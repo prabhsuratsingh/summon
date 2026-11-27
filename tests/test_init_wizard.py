@@ -1,10 +1,9 @@
 import json
-from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import httpx
-from conftest import make_key
+from conftest import ScriptedPrompter, make_key
 from rich.console import Console
 
 from summon.core import config, secrets, ssh
@@ -14,36 +13,6 @@ from summon.hub.auth import HfIdentity
 from summon.providers.vast.client import VastClient
 from summon.ui import init_wizard
 from summon.ui.init_wizard import Deps
-
-T = TypeVar("T")
-
-
-class ScriptedPrompter:
-    """Answers prompts from a list, in order."""
-
-    def __init__(self, answers: list[Any]) -> None:
-        self.answers = list(answers)
-        self.asked: list[str] = []
-
-    def _next(self, message: str) -> Any:
-        self.asked.append(message)
-        assert self.answers, f"unexpected prompt: {message}"
-        return self.answers.pop(0)
-
-    def secret(self, message: str) -> str:
-        return str(self._next(message))
-
-    def text(self, message: str, default: str = "") -> str:
-        return str(self._next(message))
-
-    def confirm(self, message: str, default: bool = True) -> bool:
-        return bool(self._next(message))
-
-    def select(self, message: str, choices: Sequence[tuple[str, T]], default: T | None = None) -> T:
-        answer = self._next(message)
-        values = [v for _, v in choices]
-        assert answer in values, f"{answer!r} not in {values!r}"
-        return answer  # type: ignore[no-any-return]
 
 
 class FakeVast:

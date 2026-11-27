@@ -1,3 +1,4 @@
+import pytest
 from typer.testing import CliRunner
 
 from summon import __version__
@@ -51,3 +52,28 @@ def test_init_check_without_credentials_fails() -> None:
     result = runner.invoke(app, ["init", "--check"])
     assert result.exit_code == 1
     assert "Run summon init" in result.output
+
+
+def test_models_search_and_info_use_hub(monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_model_picker import details, summary
+
+    from summon import cli
+
+    monkeypatch.setattr(cli, "search_models", lambda q, **kw: [summary("Qwen/Qwen2.5-7B-Instruct")])
+    monkeypatch.setattr(cli, "inspect_model", lambda repo: details(repo, fmt="gguf"))
+    result = runner.invoke(app, ["models", "search", "qwen"])
+    assert result.exit_code == 0, result.output
+    assert "Qwen/Qwen2.5" in result.output
+    info = runner.invoke(app, ["models", "info", "x/y-GGUF", "--variant", "Q8_0"])
+    assert info.exit_code == 0, info.output
+    assert "VRAM for Q8_0" in info.output
+    bad = runner.invoke(app, ["models", "info", "x/y-GGUF", "--variant", "Q5_K_M"])
+    assert bad.exit_code == 1 and "No GGUF variant" in bad.output
+
+
+def test_models_search_no_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    from summon import cli
+
+    monkeypatch.setattr(cli, "search_models", lambda q, **kw: [])
+    result = runner.invoke(app, ["models", "search", "zzz"])
+    assert result.exit_code == 1

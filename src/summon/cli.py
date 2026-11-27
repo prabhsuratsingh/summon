@@ -15,7 +15,9 @@ from rich.table import Table
 from summon import __version__
 from summon.core import config, paths
 from summon.core.errors import SummonError
-from summon.ui import init_wizard
+from summon.hub.inspect import inspect_model
+from summon.hub.search import search_models
+from summon.ui import init_wizard, model_picker, tables
 from summon.ui.prompts import Aborted, QuestionaryPrompter
 
 app = typer.Typer(
@@ -26,6 +28,8 @@ app = typer.Typer(
 )
 config_app = typer.Typer(help="View and change settings.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
+models_app = typer.Typer(help="Find models on Hugging Face and size them.", no_args_is_help=True)
+app.add_typer(models_app, name="models")
 
 console = Console()
 
@@ -152,6 +156,61 @@ def config_path() -> None:
 
 def _fmt(value: object) -> str:
     return "-" if value is None else str(value)
+
+
+# --------------------------------------------------------------------------- models
+
+
+@models_app.command("search")
+@friendly_errors
+def models_search(
+    query: Annotated[str, typer.Argument(help="Search text, e.g. 'qwen 7b'.")] = "",
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=100)] = 20,
+    gguf: Annotated[
+        bool, typer.Option("--gguf", help="Only GGUF repos (Ollama, llama.cpp).")
+    ] = False,
+    all_models: Annotated[
+        bool, typer.Option("--all", help="Include base (non-instruct) models.")
+    ] = False,
+    no_gated: Annotated[bool, typer.Option("--no-gated", help="Hide gated models.")] = False,
+) -> None:
+    """Search text-generation models, most downloaded first."""
+    with console.status("Searching Hugging Face..."):
+        results = search_models(
+            query,
+            limit=limit,
+            gguf_only=gguf,
+            instruct_only=not all_models,
+            include_gated=not no_gated,
+        )
+    if not results:
+        console.print("[yellow]No matching models.[/] Try a broader query or --all.")
+        raise typer.Exit(code=1)
+    console.print(tables.search_table(results))
+
+
+@models_app.command("info")
+@friendly_errors
+def models_info(
+    repo_id: Annotated[str, typer.Argument(help="Repo id, e.g. Qwen/Qwen2.5-7B-Instruct.")],
+    variant: Annotated[
+        str | None, typer.Option("--variant", "-v", help="GGUF quantization, e.g. Q4_K_M.")
+    ] = None,
+) -> None:
+    """Exact size, VRAM needs per context length, access status."""
+    with console.status(f"Inspecting {repo_id}..."):
+        details = inspect_model(repo_id)
+    chosen = details.variant(variant) if variant else None
+    console.print(tables.details_view(details, chosen))
+
+
+@models_app.command("pick")
+@friendly_errors
+def models_pick() -> None:
+    """Interactively search and choose a model (the deploy wizard's first step)."""
+    selection = model_picker.pick_model(console, QuestionaryPrompter())
+    suffix = f" ({selection.variant.label})" if selection.variant else ""
+    console.print(f"[green]Selected[/] {selection.repo_id}{suffix}")
 
 
 # --------------------------------------------------------------------------- later phases

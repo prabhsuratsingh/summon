@@ -1,7 +1,8 @@
 """Isolate every test from the real machine: temp home, in-memory keyring, fake ~/.ssh."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any, TypeVar
 
 import keyring
 import keyring.backend
@@ -9,6 +10,8 @@ import keyring.errors
 import pytest
 
 from summon.core import paths
+
+T = TypeVar("T")
 
 
 class MemoryKeyring(keyring.backend.KeyringBackend):
@@ -65,3 +68,31 @@ def make_key(directory: Path, name: str, key_type: str = "ssh-ed25519", body: st
     blob = body or f"AAAA{name.upper()}"
     (directory / f"{name}.pub").write_text(f"{key_type} {blob} me@{name}\n", encoding="utf-8")
     return private
+
+
+class ScriptedPrompter:
+    """Answers prompts from a list, in order."""
+
+    def __init__(self, answers: list[Any]) -> None:
+        self.answers = list(answers)
+        self.asked: list[str] = []
+
+    def _next(self, message: str) -> Any:
+        self.asked.append(message)
+        assert self.answers, f"unexpected prompt: {message}"
+        return self.answers.pop(0)
+
+    def secret(self, message: str) -> str:
+        return str(self._next(message))
+
+    def text(self, message: str, default: str = "") -> str:
+        return str(self._next(message))
+
+    def confirm(self, message: str, default: bool = True) -> bool:
+        return bool(self._next(message))
+
+    def select(self, message: str, choices: Sequence[tuple[str, T]], default: T | None = None) -> T:
+        answer = self._next(message)
+        values = [v for _, v in choices]
+        assert answer in values, f"{answer!r} not in {values!r}"
+        return answer  # type: ignore[no-any-return]
