@@ -6,6 +6,7 @@ from rich.table import Table
 from rich.text import Text
 
 from summon import sizing
+from summon.core.db import Deployment
 from summon.hub import client
 from summon.hub.inspect import Access, GgufVariant, ModelDetails
 from summon.hub.search import APPROX_CONTEXT, ModelSummary
@@ -279,5 +280,35 @@ def instances_table(instances: list[Instance]) -> Table:
             f"{inst.uptime_hours:.1f} h",
             f"${inst.cost_so_far:.2f}",
             ssh,
+        )
+    return table
+
+
+def deployments_table(rows: list[tuple[Deployment, Instance | None]]) -> Table:
+    """Local deployments joined with their live Vast instance (None if not found)."""
+    table = Table(title="Deployments", header_style="bold")
+    table.add_column("Name", overflow="fold")
+    table.add_column("Model", overflow="fold")
+    table.add_column("Engine")
+    table.add_column("GPU")
+    table.add_column("Status")
+    table.add_column("$/hr", justify="right")
+    table.add_column("Uptime", justify="right")
+    table.add_column("Cost so far", justify="right")
+    for dep, inst in rows:
+        status = dep.status.replace("_", " ")
+        if inst is not None and dep.is_active and not inst.is_running:
+            status += f" ({inst.status})"
+        color = "green" if dep.status == "ready" else "yellow" if dep.is_active else "dim"
+        live = inst is not None and dep.is_active
+        table.add_row(
+            dep.name,
+            dep.model_id,
+            ENGINE_NAMES.get(dep.engine, dep.engine),
+            dep.gpu_name or "-",
+            f"[{color}]{status}[/]",
+            f"${dep.dph:.3f}" if dep.dph else "-",
+            f"{inst.uptime_hours:.1f} h" if live and inst else "-",
+            f"${inst.cost_so_far:.2f}" if live and inst else "-",
         )
     return table

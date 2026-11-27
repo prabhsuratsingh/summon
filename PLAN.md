@@ -285,6 +285,16 @@ Build query from sizing:
 - Hosts can fail during startup and stay in `loading` forever while billing (seen: `docker_build() error writing dockerfile`, twice on the same machine). `wait_until` fails fast on such errors; **deploy retries must destroy the instance and exclude that `machine_id`**, not just the offer id.
 - Logs: `PUT /api/v0/instances/request_logs/{id}/` returns a presigned `result_url`, fetched without the auth header after a short delay.
 
+**Decided in Phase 4** (how deploys actually run):
+
+- vLLM image pinned to `vllm/vllm-openai:v0.34.0` (CUDA 13.0, ~10 GB download, ~25 GB unpacked). Offers are filtered to `cuda_max_good >= 13.0` (consumer GPUs cannot use CUDA forward-compat) and `compute_cap >= 800` (Ampere+; FP4 models need 1000).
+- Instances use `runtype: ssh_direct` with the engine image itself. The onstart script writes `/workspace/summon/run.sh` and starts it with `nohup`; run.sh writes `engine.log` and, when the engine exits, `exit_code`. "Engine died" is a file test, so log patterns only *explain* a failure and never trigger one on a stray warning.
+- Secrets (server API key, HF token for gated models only) are exported inside run.sh (mode 700), not passed as Docker `-e` env: Vast does not reliably expose `-e` variables to onstart in SSH mode. The HF token is only sent when the model is gated.
+- Each instance gets its own known_hosts file (`<data dir>/known_hosts/instance-<id>`): trust on first use, pinned for that instance; IPs/ports are reused across customers, so a shared file would raise "host key changed". The path is quoted in `-o UserKnownHostsFile=` because ssh splits that option on spaces.
+- The ssh tunnel runs in its own process group, so Ctrl+C in the terminal never kills it; the app closes it.
+- Retries: host-side failures (image/startup errors, SSH never answering, driver mismatch) destroy the instance and search again excluding that `machine_id`, up to 3 attempts. Model-side failures (OOM, context too long, gated, unsupported architecture) are not retried.
+- Deployment API keys live in the keyring as `deployment:<name>`; `summon ls` reconciles the local DB with Vast (vanished instances marked destroyed, unknown `summon:` instances reported, never destroyed automatically).
+
 ### 4.5 Access path
 
 Default: **SSH tunnel**. Engine binds `127.0.0.1:<port>` inside the container; CLI runs

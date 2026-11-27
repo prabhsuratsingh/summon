@@ -1,0 +1,69 @@
+"""Readiness checks and a first test request, through the tunnel."""
+
+import time
+from dataclasses import dataclass
+
+import httpx
+
+
+def is_ready(
+    http: httpx.Client, base_url: str, *, health_path: str, api_key: str, served_name: str
+) -> bool:
+    """True when the health endpoint answers 200 and the model is listed."""
+    try:
+        if http.get(f"{base_url}{health_path}").status_code != 200:
+            return False
+        r = http.get(f"{base_url}/v1/models", headers={"Authorization": f"Bearer {api_key}"})
+    except httpx.HTTPError:  # tunnel up but engine not listening yet: connection reset
+        return False
+    if r.status_code != 200:
+        return False
+    try:
+        ids = {m.get("id") for m in r.json().get("data", [])}
+    except ValueError:
+        return False
+    return served_name in ids
+
+
+@dataclass(frozen=True)
+class SmokeResult:
+    reply: str
+    seconds: float
+    completion_tokens: int | None
+
+    @property
+    def tokens_per_second(self) -> float | None:
+        if not self.completion_tokens or self.seconds <= 0:
+            return None
+        return self.completion_tokens / self.seconds
+
+
+def smoke_test(
+    http: httpx.Client,
+    base_url: str,
+    *,
+    api_key: str,
+    served_name: str,
+    prompt: str = "Introduce yourself in one short sentence.",
+) -> SmokeResult:
+    started = time.monotonic()
+    r = http.post(
+        f"{base_url}/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={
+            "model": served_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 64,
+            "temperature": 0.7,
+        },
+        timeout=120.0,
+    )
+    r.raise_for_status()
+    data = r.json()
+    reply = data["choices"][0]["message"].get("content") or ""
+    usage = data.get("usage") or {}
+    return SmokeResult(
+        reply=reply.strip(),
+        seconds=time.monotonic() - started,
+        completion_tokens=usage.get("completion_tokens"),
+    )

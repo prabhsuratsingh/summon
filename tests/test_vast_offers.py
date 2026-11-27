@@ -373,3 +373,9 @@ def test_ssh_endpoints_prefer_direct() -> None:
     proxy_only = Instance.model_validate({"id": 2, "ssh_host": "ssh2.vast.ai", "ssh_port": 1})
     assert proxy_only.ssh_endpoints == [("ssh2.vast.ai", 1)]
     assert Instance.model_validate({"id": 3}).ssh_endpoints == []
+
+
+def test_query_excludes_failed_machines() -> None:
+    body = OfferQuery(exclude_machine_ids=[7, 3, 7]).to_body()
+    assert body["machine_id"] == {"notin": [3, 7]}
+    assert "machine_id" not in OfferQuery().to_body()

@@ -10,6 +10,7 @@ import typer
 from rich.table import Table
 
 from summon import __version__
+from summon.commands import deploy as deploy_commands
 from summon.commands import vast as vast_commands
 from summon.core import config, paths
 from summon.hub.inspect import inspect_model
@@ -30,6 +31,7 @@ models_app = typer.Typer(help="Find models on Hugging Face and size them.", no_a
 app.add_typer(models_app, name="models")
 app.add_typer(vast_commands.gpus_app, name="gpus")
 app.add_typer(vast_commands.vast_app, name="vast")
+deploy_commands.register(app)
 
 
 def _not_yet(phase: int) -> None:
@@ -193,27 +195,9 @@ def models_pick() -> None:
 
 
 @app.command()
-def deploy() -> None:
-    """Search a model, pick an engine and a GPU, and deploy it."""
-    _not_yet(4)
-
-
-@app.command()
 def chat(name: Annotated[str | None, typer.Argument(help="Deployment name.")] = None) -> None:
     """Chat with a running deployment."""
     _not_yet(5)
-
-
-@app.command("ls")
-def list_deployments() -> None:
-    """List deployments with status and cost."""
-    _not_yet(4)
-
-
-@app.command()
-def destroy(name: Annotated[str, typer.Argument(help="Deployment name.")]) -> None:
-    """Destroy a deployment's instance and stop billing."""
-    _not_yet(4)
 
 
 @app.command()
