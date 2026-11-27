@@ -30,7 +30,7 @@ from summon.providers.vast.models import Offer
 from summon.providers.vast.query import OfferQuery
 from summon.ui import model_picker, tables
 from summon.ui.progress import ProgressView
-from summon.ui.prompts import Prompter
+from summon.ui.prompts import Aborted, Prompter
 
 MAX_ATTEMPTS = 3
 _CANCEL = -1
@@ -421,49 +421,71 @@ def finish(
     smoke: bool = True,
     transport: httpx.BaseTransport | None = None,
 ) -> None:
+    """READY: chat (interactive) or a quick test message (``--yes``), then the destroy question."""
     dep, tunnel = running.deployment, running.tunnel
     api_key = secrets.get_deployment_key(dep.name) or ""
     try:
-        if smoke:
-            with console.status("Sending a test message..."):
-                try:
-                    with httpx.Client(timeout=120.0, transport=transport) as http:
-                        result = health.smoke_test(
-                            http, tunnel.base_url, api_key=api_key, served_name=dep.served_name
-                        )
-                except (httpx.HTTPError, KeyError, ValueError) as exc:
-                    console.print(f"[yellow]Test message failed:[/] {exc}")
-                    result = None
-            if result is not None:
-                speed = (
-                    f", {result.tokens_per_second:.0f} tok/s" if result.tokens_per_second else ""
-                )
-                console.print(f"[green]Model says:[/] {result.reply}")
-                console.print(f"[dim]({result.seconds:.1f} s{speed})[/]")
-        console.print(endpoint_panel(tunnel.base_url, api_key, dep.served_name))
-        console.print(
-            "[dim]Chat in the terminal arrives in Phase 5. Until then, use the endpoint above.[/]"
-        )
-        if not opts.yes:
-            try:
-                console.input("Press [bold]Enter[/] to close the tunnel... ")
-            except (KeyboardInterrupt, EOFError):
-                console.print()
+        if opts.yes:
+            if smoke:
+                _smoke(console, tunnel.base_url, api_key, dep.served_name, transport)
+            console.print(endpoint_panel(tunnel.base_url, api_key, dep.served_name))
+        else:
+            from summon.chat.launch import run_chat  # the REPL pulls in prompt_toolkit
+
+            inst = client.get_instance(dep.instance_id) if dep.instance_id is not None else None
+            console.print(
+                f"[dim]Endpoint for other tools: {tunnel.base_url}/v1 "
+                f"(`summon tunnel {dep.name}` shows the key)[/]"
+            )
+            run_chat(
+                console, client, dep, tunnel, running.target, api_key,
+                started_at=inst.start_date if inst else None,
+            )  # fmt: skip
     finally:
         tunnel.close()
+    if opts.yes and not opts.keep:
+        destroy_deployment(client, dep)
+        console.print(f"[green]Destroyed {dep.name}.[/] Billing stopped.")
+        return
+    offer_destroy(console, client, dep, prompter, keep=opts.keep)
 
-    settings = config.load()
-    keep = opts.keep or (
-        not opts.yes
-        and not prompter.confirm(
-            f"Destroy {dep.name} now? (${dep.dph or 0:.3f}/hr while it runs)",
-            default=settings.deploy.destroy_on_exit,
-        )
-    )
+
+def _smoke(
+    console: Console,
+    base_url: str,
+    api_key: str,
+    served_name: str,
+    transport: httpx.BaseTransport | None,
+) -> None:
+    with console.status("Sending a test message..."):
+        try:
+            with httpx.Client(timeout=120.0, transport=transport) as http:
+                result = health.smoke_test(http, base_url, api_key=api_key, served_name=served_name)
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            console.print(f"[yellow]Test message failed:[/] {exc}")
+            return
+    speed = f", {result.tokens_per_second:.0f} tok/s" if result.tokens_per_second else ""
+    console.print(f"[green]Model says:[/] {result.reply}")
+    console.print(f"[dim]({result.seconds:.1f} s{speed})[/]")
+
+
+def offer_destroy(
+    console: Console, client: VastClient, dep: db.Deployment, prompter: Prompter, *, keep: bool
+) -> None:
+    """The end-of-session question; its default comes from ``deploy.destroy_on_exit``."""
+    if not keep:
+        settings = config.load()
+        try:
+            keep = not prompter.confirm(
+                f"Destroy {dep.name} now? (${dep.dph or 0:.3f}/hr while it runs)",
+                default=settings.deploy.destroy_on_exit,
+            )
+        except (Aborted, KeyboardInterrupt):
+            keep = True
     if keep:
         console.print(
-            f"[yellow]{dep.name} keeps running and billing.[/] Reopen: summon tunnel {dep.name}   "
-            f"Destroy: summon destroy {dep.name}"
+            f"[yellow]{dep.name} keeps running and billing.[/] Chat again: summon chat {dep.name}"
+            f"   Destroy: summon destroy {dep.name}"
         )
         return
     destroy_deployment(client, dep)

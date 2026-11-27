@@ -33,5 +33,5 @@ def test_update_rejects_unknown_fields() -> None:
 def test_migrations_are_idempotent() -> None:
     new_deployment("one-0001")
     with db.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(db._MIGRATIONS)
     assert db.get("one-0001") is not None

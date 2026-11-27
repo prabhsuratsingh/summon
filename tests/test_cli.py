@@ -27,9 +27,9 @@ def test_no_args_shows_banner() -> None:
 
 
 def test_unimplemented_command_exits_nonzero() -> None:
-    result = runner.invoke(app, ["chat"])
+    result = runner.invoke(app, ["credits"])
     assert result.exit_code == 1
-    assert "Phase 5" in result.output
+    assert "Phase 6" in result.output
 
 
 def test_config_set_show_get() -> None:

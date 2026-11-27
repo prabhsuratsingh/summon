@@ -311,6 +311,16 @@ Optional (later): direct public port with engine `--api-key` (not allowed for Ol
 - Metrics: TTFT, tokens/sec, tokens per turn; shown in toolbar.
 - Update `last_activity_at` on each turn (feeds idle auto-destroy).
 
+**Decided in Phase 5:**
+
+- Streaming renders block by block: a reply is split at blank lines outside code fences and `$$…$$`; finished blocks are printed for good (math converted then, since a finished block holds complete LaTeX) and only the unfinished block lives in a small `rich.live` region. Long replies scroll normally instead of fighting the terminal height. This replaces "convert on completion" from 4.9.
+- Math conversion: flatlatex with `allow_zw=False` (keeps `(n(n+1))/2` readable instead of tiny glyphs) and `keep_spaces=True`, plus ~60 aliases models commonly use (`\le`, `\dfrac`, `	ext{}`, `\left/ight`, `\implies`, function names...). Any command left unconverted means the segment is shown as raw LaTeX; pylatexenc is only a fallback for flatlatex crashes, because it silently drops unknown commands.
+- Thinking models: a leading `<think>…</think>` block or a `reasoning_content` delta is shown as "Thinking… (N tokens)" then "(thought for N s)", and not sent back in later turns.
+- Context: `max_tokens` per request shrinks to the room left; a message that cannot fit is refused before sending (`/compact` or `/new`); a warning appears when the next reply might not fit.
+- Ctrl+C during a reply closes the stream and keeps the partial reply. A lost connection reopens the tunnel and retries once.
+- REPL commands as in 1.3, plus `/retry`, `/compact`, `/title` (`/save` alias; saving is automatic), `/clear`; `//text` sends a message starting with `/`. `summon history list|show|export|delete` works offline.
+- After `summon deploy` reaches READY it drops straight into the chat; `--yes` keeps the non-interactive test-message path.
+
 ### 4.7 Credits & cost
 
 - Balance: `GET /users/current/` (credit field) — refresh every 60 s in REPL toolbar, and on `credits`.

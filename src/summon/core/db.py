@@ -1,6 +1,6 @@
 """Local SQLite database (``<data dir>/summon.db``).
 
-Phase 4 stores deployments; conversations and the cost ledger join in Phases 5-6.
+Deployments (Phase 4), conversations and messages (Phase 5); the cost ledger joins in Phase 6.
 Schema changes are numbered migrations tracked with ``PRAGMA user_version``.
 """
 
@@ -44,6 +44,27 @@ _MIGRATIONS: tuple[str, ...] = (
         last_activity_at TEXT
     );
     CREATE INDEX deployments_instance ON deployments(instance_id);
+    """,
+    """
+    CREATE TABLE conversations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        deployment_name TEXT,
+        model_id TEXT NOT NULL,
+        title TEXT,
+        system_prompt TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX messages_conversation ON messages(conversation_id, id);
     """,
 )
 
@@ -99,6 +120,7 @@ def connect(path: Path | None = None) -> Iterator[sqlite3.Connection]:
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(target)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     try:
         _migrate(conn)
         with conn:  # commit on success, roll back on error

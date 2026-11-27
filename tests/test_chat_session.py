@@ -1,0 +1,128 @@
+"""ChatSession against a fake streaming server: history, usage, thinking, limits."""
+
+from typing import Any
+
+import httpx2
+import pytest
+from chat_fakes import FakeServer, sse
+
+from summon.chat import history
+from summon.chat.session import MATH_HINT, ChatSession, ThinkSplitter
+from summon.core.errors import ServiceError
+
+
+def session(server: FakeServer, **kw: Any) -> ChatSession:
+    return ChatSession(client=server.client(), model="Qwen/Q", context=4096, **kw)
+
+
+def collect() -> tuple[list[tuple[str, str]], Any]:
+    events: list[tuple[str, str]] = []
+    return events, lambda kind, chunk: events.append((kind, chunk))
+
+
+def test_turns_send_full_history_and_record_usage() -> None:
+    server = FakeServer([sse(["Hi", " there"], usage=(12, 2)), sse(["Sure."], usage=(30, 1))])
+    chat = session(server, system_prompt="Be brief.")
+    events, on = collect()
+    stats = chat.send("hello", on)
+    assert "".join(c for _, c in events) == "Hi there"
+    assert stats.prompt_tokens == 12 and stats.completion_tokens == 2
+    assert stats.ttft_s is not None and stats.finish_reason == "stop"
+
+    chat.send("again", on)
+    sent = server.requests[1]
+    assert sent["stream"] is True and sent["stream_options"] == {"include_usage": True}
+    assert [m["role"] for m in sent["messages"]] == ["system", "user", "assistant", "user"]
+    assert (
+        sent["messages"][0]["content"].startswith("Be brief.")
+        and MATH_HINT in sent["messages"][0]["content"]
+    )
+    assert chat.tokens_in_context == 31
+
+
+def test_messages_are_persisted_and_reloadable() -> None:
+    server = FakeServer([sse(["4"])])
+    chat = session(server, deployment_name="dep-1")
+    chat.send("2+2?", collect()[1])
+    conv_id = chat.conversation_id
+    assert conv_id is not None
+    conv = history.get(conv_id)
+    assert conv is not None and conv.title == "2+2?" and conv.message_count == 2
+    assert [m.role for m in history.messages(conv_id)] == ["user", "assistant"]
+
+    other = session(FakeServer([]))
+    other.load(conv_id)
+    assert [m["role"] for m in other.messages] == ["system", "user", "assistant"]
+    assert other.conversation_id == conv_id
+
+
+def test_reasoning_field_and_think_tags_are_separated() -> None:
+    server = FakeServer(
+        [
+            sse(["Answer"], reasoning=["let me ", "think"]),
+            sse(["<thi", "nk>hmm</th", "ink>\n\nDone"]),
+        ]
+    )
+    chat = session(server)
+    events, on = collect()
+    chat.send("q1", on)
+    assert ("think", "let me ") in events and events[-1] == ("text", "Answer")
+    events.clear()
+    chat.send("q2", on)
+    assert "".join(c for k, c in events if k == "think") == "hmm"
+    assert "".join(c for k, c in events if k == "text") == "Done"
+    assert chat.messages[-1]["content"] == "Done"  # thinking is not sent back
+
+
+def test_think_splitter_only_treats_leading_tag_as_thinking() -> None:
+    splitter = ThinkSplitter()
+    out = splitter.feed("Use <think> tags like this") + splitter.flush()
+    assert out == [("text", "Use <think> tags like this")]
+
+
+def test_server_error_keeps_history_clean() -> None:
+    def bad(body: dict[str, Any]) -> httpx2.Response:
+        return httpx2.Response(400, json={"error": {"message": "maximum context length is 4096"}})
+
+    chat = session(FakeServer([bad]))
+    with pytest.raises(ServiceError) as info:
+        chat.send("hi", collect()[1])
+    assert "400" in info.value.message and "maximum context" in (info.value.hint or "")
+    assert [m["role"] for m in chat.messages] == ["system"]
+
+
+def test_too_long_conversation_is_refused_before_sending() -> None:
+    server = FakeServer([])
+    chat = session(server)
+    with pytest.raises(ServiceError, match="too long"):
+        chat.send("x" * 20_000, collect()[1])
+    assert server.requests == []
+
+
+def test_compact_drops_oldest_turns_keeps_system() -> None:
+    chat = session(FakeServer([]))
+    for i in range(10):
+        chat.messages += [
+            {"role": "user", "content": f"q{i} " + "x" * 1000},
+            {"role": "assistant", "content": f"a{i} " + "y" * 1000},
+        ]
+    dropped = chat.compact()
+    assert dropped > 0 and dropped % 2 == 0
+    assert chat.messages[0]["role"] == "system"
+    assert chat.messages[1]["role"] == "user" and chat.messages[-1]["content"].startswith("a9")
+
+
+def test_max_tokens_shrinks_to_fit_context() -> None:
+    server = FakeServer([sse(["ok"])])
+    chat = session(server, max_tokens=4000)
+    chat.send("y" * 7000, collect()[1])  # ~2000 tokens of prompt
+    assert server.requests[0]["max_tokens"] < 4000 - 1500
+
+
+def test_retry_regenerates_last_reply() -> None:
+    server = FakeServer([sse(["first"]), sse(["second"])])
+    chat = session(server)
+    chat.send("q", collect()[1])
+    chat.retry(collect()[1])
+    assert [m["content"] for m in chat.messages[1:]] == ["q", "second"]
+    assert len(server.requests[1]["messages"]) == 2

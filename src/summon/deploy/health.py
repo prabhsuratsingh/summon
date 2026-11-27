@@ -25,6 +25,27 @@ def is_ready(
     return served_name in ids
 
 
+def wait_ready(
+    http: httpx.Client,
+    base_url: str,
+    *,
+    health_path: str,
+    api_key: str,
+    served_name: str,
+    tries: int = 5,
+    delay_s: float = 2.0,
+) -> bool:
+    """:func:`is_ready`, retried: a freshly opened tunnel can need a moment."""
+    for attempt in range(tries):
+        if is_ready(
+            http, base_url, health_path=health_path, api_key=api_key, served_name=served_name
+        ):
+            return True
+        if attempt + 1 < tries:
+            time.sleep(delay_s)
+    return False
+
+
 @dataclass(frozen=True)
 class SmokeResult:
     reply: str

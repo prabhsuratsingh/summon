@@ -152,7 +152,7 @@ def destroy(
 # --------------------------------------------------------------------------- tunnel, logs
 
 
-def _reach(client: VastClient, dep: db.Deployment) -> tuple[Instance, SshTarget]:
+def reach(client: VastClient, dep: db.Deployment) -> tuple[Instance, SshTarget]:
     if not dep.is_active or dep.instance_id is None:
         raise SummonError(f"{dep.name} is {dep.status}", hint="Deploy again with `summon deploy`.")
     inst = client.get_instance(dep.instance_id)
@@ -179,7 +179,7 @@ def tunnel(
         raise SummonError(f"No API key stored for {dep.name}")
     engine = registry.get(dep.engine)
     with client_from_secrets() as client, console.status(f"Connecting to {dep.name}..."):
-        _, target = _reach(client, dep)
+        _, target = reach(client, dep)
     with (
         Tunnel(target, dep.remote_port, port or dep.local_port) as tun,
         httpx.Client(timeout=10.0) as http,
@@ -208,7 +208,7 @@ def logs(
     """Show the engine log of a deployment."""
     dep = _resolve(name)
     with client_from_secrets() as client, console.status("Fetching the engine log..."):
-        _, target = _reach(client, dep)
+        _, target = reach(client, dep)
         result = remote.run(target, f"tail -n {tail} {LOG_FILE} 2>&1", timeout=30)
     if result.returncode != 0:
         raise SummonError("Could not read the engine log", hint=result.stderr.strip() or None)

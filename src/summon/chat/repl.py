@@ -1,0 +1,490 @@
+"""The chat REPL: prompt, slash commands, streaming replies, status bar.
+
+Keys: Enter sends. Esc then Enter (or Alt+Enter) adds a new line; a message starting
+with triple quotes continues until the closing triple quotes. Ctrl+C stops a reply (or
+clears the input line); Ctrl+D or /exit leaves.
+"""
+
+import contextlib
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from rich.console import Console
+from rich.markup import escape
+from rich.table import Table
+
+from summon.chat import history
+from summon.chat.render import MathMode, StreamView, render
+from summon.chat.session import ChatSession, TurnStats
+from summon.core.errors import SummonError
+
+HELP = [
+    ("/help", "this list"),
+    ("/new", "start a new conversation"),
+    ("/system [text|none]", "show or set the system prompt"),
+    ("/temp <0-2>", "sampling temperature"),
+    ("/max <n>", "max tokens per reply"),
+    ("/math unicode|raw", "how LaTeX math is shown (re-renders the last reply)"),
+    ("/retry", "regenerate the last reply"),
+    ("/compact", "drop the oldest turns to free context"),
+    ("/history [n]", "recent saved conversations"),
+    ("/load <id>", "continue a saved conversation"),
+    ("/title <text>", "rename this conversation (it is saved automatically)"),
+    ("/export md|json [file]", "write this conversation to a file"),
+    ("/cost", "what this session has cost so far"),
+    ("/model", "model, engine, GPU, context"),
+    ("/logs [n]", "last lines of the engine log"),
+    ("/clear", "clear the screen"),
+    ("/exit", "leave (Ctrl+D also works)"),
+]
+
+
+@dataclass
+class ChatContext:
+    """What the REPL knows about where the model runs. All optional (tests, local use)."""
+
+    engine: str = ""
+    gpu: str = ""
+    dph: float | None = None
+    started_at: float | None = None  # epoch seconds the instance started billing
+    balance: Callable[[], float | None] | None = None
+    logs: Callable[[int], str] | None = None
+    reconnect: Callable[[], None] | None = None  # reopen the tunnel
+
+
+def _tokens(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+class ChatApp:
+    def __init__(
+        self,
+        console: Console,
+        session: ChatSession,
+        ctx: ChatContext | None = None,
+        *,
+        math: MathMode = "unicode",
+        on_turn: Callable[[], None] | None = None,
+    ) -> None:
+        self.console = console
+        self.session = session
+        self.ctx = ctx or ChatContext()
+        self.math: MathMode = math
+        self.on_turn = on_turn
+        self._balance: float | None = None
+        self._balance_at = 0.0
+        self._stop = threading.Event()
+
+    # ----------------------------------------------------------------------- status
+
+    def session_cost(self) -> float | None:
+        if self.ctx.dph is None or self.ctx.started_at is None:
+            return None
+        return self.ctx.dph * max(0.0, time.time() - self.ctx.started_at) / 3600
+
+    def _refresh_balance(self) -> None:
+        if self.ctx.balance is None:
+            return
+        with contextlib.suppress(Exception):  # the status bar must never crash the chat
+            self._balance = self.ctx.balance()
+        self._balance_at = time.monotonic()
+
+    def _balance_loop(self) -> None:
+        while not self._stop.wait(60):
+            self._refresh_balance()
+
+    def toolbar(self) -> str:
+        parts = [self.session.model.rsplit("/", 1)[-1]]
+        if self.ctx.engine:
+            parts.append(self.ctx.engine)
+        if self.ctx.gpu:
+            parts.append(self.ctx.gpu)
+        last = self.session.last
+        if last and last.tokens_per_second:
+            parts.append(f"{last.tokens_per_second:.0f} tok/s")
+        used = self.session.tokens_in_context
+        parts.append(f"ctx {_tokens(used)}/{_tokens(self.session.context)}")
+        cost = self.session_cost()
+        if cost is not None:
+            parts.append(f"session ${cost:.2f}")
+        if self._balance is not None:
+            parts.append(f"balance ${self._balance:.2f}")
+        return " " + " · ".join(parts) + " "
+
+    # ----------------------------------------------------------------------- turns
+
+    def ask(self, text: str) -> TurnStats | None:
+        return self._run_turn(lambda on_event: self.session.send(text, on_event))
+
+    def _run_turn(self, call: Callable[..., TurnStats]) -> TurnStats | None:
+        think = {"chars": 0, "start": 0.0, "done": False}
+        view = StreamView(self.console, self.math)
+
+        def on_event(kind: str, chunk: str) -> None:
+            if kind == "think":
+                if not think["chars"]:
+                    think["start"] = time.monotonic()
+                think["chars"] = int(think["chars"]) + len(chunk)
+                view.set_status(f"Thinking... ({_tokens(int(think['chars']) // 4)} tokens)")
+                return
+            if think["chars"] and not think["done"]:
+                think["done"] = True
+                view.set_status("")
+                view.note(f"(thought for {time.monotonic() - float(think['start']):.0f} s)")
+            view.feed(chunk)
+
+        attempts = 2 if self.ctx.reconnect else 1
+        stats: TurnStats | None = None
+        for attempt in range(attempts):
+            try:
+                with view:
+                    view.set_status("...")
+                    stats = call(on_event)
+                break
+            except SummonError as exc:
+                if "connection" in exc.message.lower() and attempt + 1 < attempts:
+                    self.console.print("[dim]Connection lost; reopening the tunnel...[/]")
+                    try:
+                        assert self.ctx.reconnect is not None
+                        self.ctx.reconnect()
+                    except SummonError as again:
+                        self._error(again)
+                        return None
+                    view = StreamView(self.console, self.math)
+                    continue
+                self._error(exc)
+                return None
+        if stats is None:
+            return None
+        self._report(stats)
+        if self.on_turn:
+            self.on_turn()
+        return stats
+
+    def _report(self, stats: TurnStats) -> None:
+        bits = []
+        if stats.ttft_s is not None:
+            bits.append(f"{stats.total_s:.1f} s")
+        if stats.tokens_per_second:
+            bits.append(f"{stats.tokens_per_second:.0f} tok/s")
+        if stats.completion_tokens:
+            bits.append(f"{stats.completion_tokens} tokens")
+        note = " · ".join(bits)
+        if stats.interrupted:
+            note += " · stopped"
+        if stats.finish_reason == "length":
+            note += " · hit the reply limit (/max to raise)"
+        self.console.print(f"[dim]{note}[/]")
+        if self.session.near_limit():
+            self.console.print(
+                f"[yellow]Context is nearly full ({_tokens(self.session.tokens_in_context)}"
+                f"/{_tokens(self.session.context)}).[/] /compact drops old turns; /new starts over."
+            )
+
+    def _error(self, exc: SummonError) -> None:
+        self.console.print(f"[red]{escape(exc.message)}[/]")
+        if exc.hint:
+            self.console.print(f"[dim]{escape(exc.hint)}[/]")
+
+    # ----------------------------------------------------------------------- commands
+
+    def handle(self, line: str) -> bool:
+        """Process one input line. Returns False when the user wants to leave."""
+        text = line.strip()
+        if not text:
+            return True
+        if not text.startswith("/") or text.startswith("//"):
+            self.ask(text[1:] if text.startswith("//") else line.strip("\n"))
+            return True
+        cmd, _, arg = text.partition(" ")
+        arg = arg.strip()
+        handler = self._commands().get(cmd.lower())
+        if handler is None:
+            self.console.print(f"Unknown command {escape(cmd)}. /help lists them.")
+            return True
+        try:
+            return handler(arg) is not False
+        except SummonError as exc:
+            self._error(exc)
+            return True
+
+    def _commands(self) -> dict[str, Callable[[str], bool | None]]:
+        return {
+            "/help": self._help,
+            "/?": self._help,
+            "/new": self._new,
+            "/system": self._system,
+            "/temp": self._temp,
+            "/max": self._max,
+            "/math": self._math,
+            "/retry": self._retry,
+            "/compact": self._compact,
+            "/history": self._history,
+            "/load": self._load,
+            "/title": self._title,
+            "/save": self._title,
+            "/export": self._export,
+            "/cost": self._cost,
+            "/model": self._model,
+            "/logs": self._logs,
+            "/clear": lambda _: self.console.clear(),
+            "/exit": lambda _: False,
+            "/quit": lambda _: False,
+        }
+
+    def _help(self, _: str) -> None:
+        table = Table(show_header=False, box=None, padding=(0, 2))
+        for name, desc in HELP:
+            table.add_row(f"[cyan]{escape(name)}[/]", desc)
+        self.console.print(table)
+        self.console.print(
+            "[dim]Esc+Enter: new line · Ctrl+C: stop a reply · start a line with // to send "
+            "a message that begins with /[/]"
+        )
+
+    def _new(self, _: str) -> None:
+        self.session.reset(self.session.system_prompt)
+        self.console.print("[green]New conversation.[/]")
+
+    def _system(self, arg: str) -> None:
+        if not arg:
+            self.console.print(escape(self.session.system_prompt or "(none)"))
+            return
+        prompt = None if arg.lower() == "none" else arg
+        self.session.set_system_prompt(prompt)
+        self.console.print(
+            "[green]System prompt " + ("cleared." if prompt is None else "set.") + "[/]"
+        )
+
+    def _temp(self, arg: str) -> None:
+        try:
+            value = float(arg)
+        except ValueError:
+            value = -1.0
+        if not 0 <= value <= 2:
+            raise SummonError("Usage: /temp <0-2>", hint=f"Now {self.session.temperature}")
+        self.session.temperature = value
+        self.console.print(f"Temperature {value}")
+
+    def _max(self, arg: str) -> None:
+        if not arg.isdigit() or not 1 <= int(arg) < self.session.context:
+            raise SummonError(
+                f"Usage: /max <1-{self.session.context - 1}>", hint=f"Now {self.session.max_tokens}"
+            )
+        self.session.max_tokens = int(arg)
+        self.console.print(f"Max reply tokens {arg}")
+
+    def _math(self, arg: str) -> None:
+        if arg not in ("unicode", "raw"):
+            raise SummonError("Usage: /math unicode|raw", hint=f"Now {self.math}")
+        self.math = arg  # type: ignore[assignment]
+        self.console.print(f"Math shown as {arg}.")
+        last = next(
+            (m["content"] for m in reversed(self.session.messages) if m["role"] == "assistant"),
+            None,
+        )
+        if last:
+            self.console.rule(style="dim")
+            self.console.print(render(last, self.math))
+
+    def _retry(self, _: str) -> None:
+        self._run_turn(self.session.retry)
+
+    def _compact(self, _: str) -> None:
+        before = self.session.tokens_in_context
+        dropped = self.session.compact()
+        if dropped:
+            self.console.print(
+                f"Dropped the {dropped} oldest messages "
+                f"(~{_tokens(before)} -> ~{_tokens(self.session.tokens_in_context)} tokens)."
+            )
+        else:
+            self.console.print("Nothing to drop.")
+
+    def _history(self, arg: str) -> None:
+        limit = int(arg) if arg.isdigit() else 15
+        convs = history.list_recent(limit)
+        if not convs:
+            self.console.print("No saved conversations yet.")
+            return
+        self.console.print(history_table(convs, current=self.session.conversation_id))
+        self.console.print("[dim]/load <id> to continue one.[/]")
+
+    def _load(self, arg: str) -> None:
+        if not arg.isdigit():
+            raise SummonError("Usage: /load <id>", hint="/history lists ids.")
+        conv = self.session.load(int(arg))
+        if conv.model_id != self.session.model:
+            self.console.print(
+                f"[yellow]Note:[/] this conversation was with {escape(conv.model_id)}; "
+                "continuing it with the current model."
+            )
+        self.console.print(f"[green]Loaded #{conv.id}[/] {escape(conv.title or '')}")
+        self.replay()
+
+    def replay(self, last_n: int = 6) -> None:
+        """Show the tail of the loaded conversation."""
+        shown = [m for m in self.session.messages if m["role"] in ("user", "assistant")]
+        if len(shown) > last_n:
+            self.console.print(f"[dim]... {len(shown) - last_n} earlier messages[/]")
+        for m in shown[-last_n:]:
+            if m["role"] == "user":
+                self.console.print(f"[bold cyan]>[/] {escape(m['content'])}")
+            else:
+                self.console.print(render(m["content"], self.math))
+        self.console.rule(style="dim")
+
+    def _title(self, arg: str) -> None:
+        conv_id = self.session.conversation_id
+        if conv_id is None:
+            self.console.print("Nothing saved yet - send a message first.")
+            return
+        if arg:
+            history.set_title(conv_id, arg)
+            self.console.print(f"Conversation #{conv_id} titled {escape(arg)!r}.")
+        else:
+            self.console.print(f"Saved automatically as conversation #{conv_id}.")
+
+    def _export(self, arg: str) -> None:
+        fmt, _, target = arg.partition(" ")
+        if fmt not in ("md", "json"):
+            raise SummonError("Usage: /export md|json [file]")
+        conv_id = self.session.conversation_id
+        if conv_id is None:
+            raise SummonError("Nothing to export yet")
+        path = Path(target.strip() or f"summon-chat-{conv_id}.{fmt}").expanduser()
+        path.write_text(history.export(conv_id, fmt), encoding="utf-8")
+        self.console.print(f"Wrote {escape(str(path.resolve()))}")
+
+    def _cost(self, _: str) -> None:
+        cost = self.session_cost()
+        if cost is None:
+            self.console.print("No cost information for this connection.")
+            return
+        self._refresh_balance()
+        hours = (time.time() - (self.ctx.started_at or time.time())) / 3600
+        line = f"${cost:.3f} so far ({hours:.2f} h at ${self.ctx.dph or 0:.3f}/hr)"
+        if self._balance is not None:
+            line += f" · balance ${self._balance:.2f}"
+            if self.ctx.dph:
+                line += f" (≈ {self._balance / self.ctx.dph:.0f} h left)"
+        self.console.print(line)
+
+    def _model(self, _: str) -> None:
+        s = self.session
+        self.console.print(
+            f"{escape(s.model)} · {self.ctx.engine or '?'} · {self.ctx.gpu or '?'} · "
+            f"context {s.context:,} · temp {s.temperature} · max reply {s.max_tokens}"
+        )
+
+    def _logs(self, arg: str) -> None:
+        if self.ctx.logs is None:
+            self.console.print("Logs are not available for this connection.")
+            return
+        lines = int(arg) if arg.isdigit() else 40
+        self.console.print(self.ctx.logs(lines).rstrip(), markup=False, highlight=False)
+
+    # ----------------------------------------------------------------------- loop
+
+    def run(self, read_line: Callable[[], str] | None = None) -> None:
+        """The REPL. ``read_line`` replaces the prompt (tests); it raises EOFError to stop."""
+        self._refresh_balance()
+        threading.Thread(target=self._balance_loop, daemon=True).start()
+        reader = read_line or self._prompt_reader()
+        self.console.print(
+            f"[bold]Chatting with {escape(self.session.model)}[/]  "
+            "[dim]/help for commands · Ctrl+D to leave[/]"
+        )
+        try:
+            while True:
+                try:
+                    line = reader()
+                except KeyboardInterrupt:
+                    continue
+                except EOFError:
+                    break
+                if not self.handle(line):
+                    break
+        finally:
+            self._stop.set()
+
+    def _prompt_reader(
+        self, pt_input: object = None, pt_output: object = None
+    ) -> Callable[[], str]:
+        """The real prompt; ``pt_input``/``pt_output`` let tests drive it without a terminal."""
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.keys import Keys
+
+        from summon.core import paths
+
+        bindings = KeyBindings()
+
+        @bindings.add(Keys.Enter)
+        def _(event):  # type: ignore[no-untyped-def]
+            buf = event.current_buffer
+            text = buf.text
+            if text.lstrip().startswith('"""') and text.count('"""') < 2:
+                buf.insert_text("\n")
+            else:
+                buf.validate_and_handle()
+
+        @bindings.add(Keys.Escape, Keys.Enter)
+        def _(event):  # type: ignore[no-untyped-def]
+            event.current_buffer.insert_text("\n")
+
+        hist_file = paths.data_dir() / "chat_input_history"
+        hist_file.parent.mkdir(parents=True, exist_ok=True)
+        prompt: PromptSession[str] = PromptSession(
+            history=FileHistory(str(hist_file)),
+            key_bindings=bindings,
+            multiline=True,  # Enter is handled above; this lets the buffer hold newlines
+            bottom_toolbar=self.toolbar,
+            prompt_continuation="... ",
+            refresh_interval=5,
+            input=pt_input,  # type: ignore[arg-type]
+            output=pt_output,  # type: ignore[arg-type]
+        )
+
+        def read() -> str:
+            text = prompt.prompt("> ")
+            stripped = text.strip()
+            if stripped.startswith('"""'):
+                stripped = stripped[3:]
+                if stripped.endswith('"""'):
+                    stripped = stripped[:-3]
+                return stripped.strip("\n")
+            return text
+
+        return read
+
+
+def _local_time(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return iso[:16]
+
+
+def history_table(convs: list[history.Conversation], current: int | None = None) -> Table:
+    table = Table(header_style="bold")
+    table.add_column("ID", justify="right")
+    table.add_column("Title", overflow="fold")
+    table.add_column("Model", overflow="fold")
+    table.add_column("Msgs", justify="right")
+    table.add_column("Updated")
+    for c in convs:
+        mark = " *" if c.id == current else ""
+        table.add_row(
+            f"{c.id}{mark}",
+            escape(c.title or "(untitled)"),
+            escape(c.model_id),
+            str(c.message_count),
+            _local_time(c.updated_at),
+        )
+    return table
