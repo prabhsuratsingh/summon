@@ -9,6 +9,7 @@ from summon import sizing
 from summon.hub import client
 from summon.hub.inspect import Access, GgufVariant, ModelDetails
 from summon.hub.search import APPROX_CONTEXT, ModelSummary
+from summon.providers.vast.models import Instance, Offer
 
 CONTEXT_STEPS = (4096, 8192, 16384, 32768, 65536, 131072)
 
@@ -194,5 +195,89 @@ def gguf_table(d: ModelDetails, context: int = 8192) -> Table:
             f"{e.vram_gib:.1f} GB",
             f"{e.min_gpu_gib} GB" if e.min_gpu_gib else "multi-GPU",
             str(len(v.files)),
+        )
+    return table
+
+
+# --------------------------------------------------------------------------- vast
+
+
+def offers_table(offers: list[Offer], *, interruptible: bool = False, title: str = "") -> Table:
+    table = Table(
+        title=title or "Vast.ai offers",
+        header_style="bold",
+        caption=(
+            "$/hr includes the disk you asked for. Down = download speed (model + image pull). "
+            + (
+                "Interruptible: you bid the minimum price and can be outbid."
+                if interruptible
+                else ""
+            )
+        ),
+        caption_justify="left",
+    )
+    table.add_column("#", justify="right", style="dim")
+    table.add_column("Offer", justify="right", style="dim")
+    table.add_column("GPU", overflow="fold")
+    table.add_column("VRAM", justify="right")
+    table.add_column("$/hr", justify="right", style="bold")
+    table.add_column("Reliab.", justify="right")
+    table.add_column("Down", justify="right")
+    table.add_column("CUDA", justify="right")
+    table.add_column("Where")
+    for i, o in enumerate(offers, 1):
+        price = o.min_bid if interruptible and o.min_bid else o.dph_total
+        rel = o.reliability_score
+        table.add_row(
+            str(i),
+            str(o.id),
+            o.gpu_label,
+            f"{o.vram_gib:.0f} GB" + (f" x{o.num_gpus}" if o.num_gpus > 1 else ""),
+            f"${price:.3f}",
+            f"{rel:.1%}" if rel is not None else "-",
+            f"{o.inet_down:.0f} Mbps" if o.inet_down else "-",
+            f"{o.cuda_max_good:g}" if o.cuda_max_good else "-",
+            o.country or "-",
+        )
+    return table
+
+
+def offer_choice_label(o: Offer, interruptible: bool = False) -> str:
+    price = o.min_bid if interruptible and o.min_bid else o.dph_total
+    rel = o.reliability_score
+    return (
+        f"{o.gpu_label:<20} {o.vram_gib:>4.0f} GB  ${price:>6.3f}/hr  "
+        f"{(f'{rel:.1%}' if rel is not None else '-'):>6}  "
+        f"{(f'{o.inet_down:.0f}' if o.inet_down else '-'):>5} Mbps  {o.country or '-'}"
+    )
+
+
+def _status_cell(inst: Instance) -> str:
+    color = {"running": "green", "loading": "yellow", "exited": "red"}.get(inst.status, "white")
+    return f"[{color}]{inst.status}[/]"
+
+
+def instances_table(instances: list[Instance]) -> Table:
+    table = Table(title="Vast.ai instances", header_style="bold")
+    table.add_column("ID", justify="right")
+    table.add_column("Label", overflow="fold")
+    table.add_column("GPU")
+    table.add_column("Status")
+    table.add_column("$/hr", justify="right")
+    table.add_column("Uptime", justify="right")
+    table.add_column("Cost so far", justify="right")
+    table.add_column("SSH", overflow="fold")
+    for inst in instances:
+        gpu = f"{inst.num_gpus}x {inst.gpu_name}" if (inst.num_gpus or 1) > 1 else inst.gpu_name
+        ssh = f"{inst.ssh_host}:{inst.ssh_port}" if inst.ssh_host and inst.ssh_port else "-"
+        table.add_row(
+            str(inst.id),
+            inst.label or "-",
+            gpu or "-",
+            _status_cell(inst),
+            f"${inst.dph_total:.3f}" if inst.dph_total else "-",
+            f"{inst.uptime_hours:.1f} h",
+            f"${inst.cost_so_far:.2f}",
+            ssh,
         )
     return table

@@ -109,3 +109,11 @@ def generate_key(path: Path | None = None, comment: str = "summon") -> KeyPair:
     if result.returncode != 0:
         raise SshError("ssh-keygen failed", hint=result.stderr.strip() or None)
     return read_public_key(target)
+
+
+def ssh_command(host: str, port: int, key_path: Path | None, user: str = "root") -> list[str]:
+    """Interactive SSH command for an instance."""
+    cmd = ["ssh", "-p", str(port), "-o", "StrictHostKeyChecking=accept-new"]
+    if key_path is not None:
+        cmd += ["-i", str(key_path)]
+    return [*cmd, f"{user}@{host}"]

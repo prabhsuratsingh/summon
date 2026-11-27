@@ -3,22 +3,20 @@
 Commands not built yet name the phase that implements them (see PLAN.md, section 5).
 """
 
-import functools
-from collections.abc import Callable
-from typing import Annotated, ParamSpec, TypeVar
+from typing import Annotated
 
 import keyring
 import typer
-from rich.console import Console
 from rich.table import Table
 
 from summon import __version__
+from summon.commands import vast as vast_commands
 from summon.core import config, paths
-from summon.core.errors import SummonError
 from summon.hub.inspect import inspect_model
 from summon.hub.search import search_models
 from summon.ui import init_wizard, model_picker, tables
-from summon.ui.prompts import Aborted, QuestionaryPrompter
+from summon.ui.cli_support import console, friendly_errors
+from summon.ui.prompts import QuestionaryPrompter
 
 app = typer.Typer(
     name="summon",
@@ -30,30 +28,8 @@ config_app = typer.Typer(help="View and change settings.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 models_app = typer.Typer(help="Find models on Hugging Face and size them.", no_args_is_help=True)
 app.add_typer(models_app, name="models")
-
-console = Console()
-
-P = ParamSpec("P")
-R = TypeVar("R")
-
-
-def friendly_errors(func: Callable[P, R]) -> Callable[P, R]:
-    """Show SummonError and cancelled prompts as one-line messages, not tracebacks."""
-
-    @functools.wraps(func)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        try:
-            return func(*args, **kwargs)
-        except SummonError as exc:
-            console.print(f"[red]Error:[/] {exc.message}")
-            if exc.hint:
-                console.print(f"[dim]{exc.hint}[/]")
-            raise typer.Exit(code=1) from exc
-        except (Aborted, KeyboardInterrupt) as exc:
-            console.print("[yellow]Cancelled.[/]")
-            raise typer.Exit(code=130) from exc
-
-    return wrapper
+app.add_typer(vast_commands.gpus_app, name="gpus")
+app.add_typer(vast_commands.vast_app, name="vast")
 
 
 def _not_yet(phase: int) -> None:

@@ -277,6 +277,14 @@ Build query from sizing:
 - Toggles: interruptible (cheaper, warn), region, min reliability, multi-GPU.
 - Verify field names against current Vast API docs during Phase 3; isolate them in `query.py`.
 
+**Verified against the live API in Phase 3** (docs disagree in places; code follows the live API):
+
+- Every path needs a trailing slash (otherwise 301 + JSON body). Listing instances is `GET /api/v1/instances/` (v0 is 410 Gone).
+- Offer search `POST /api/v0/bundles/`: `gpu_name` uses spaces (`"RTX 4090"`; underscores match nothing), `gpu_ram` is MB and can sit slightly under nominal (3090 Ti = 24564), `cpu_arch: amd64` excludes ARM GB10/GB200 hosts, `allocated_storage` makes `dph_total` include disk cost.
+- Create `PUT /api/v0/asks/{id}/` returns `new_contract`. With `runtype: ssh_direct` an instance has two SSH routes: direct (`public_ipaddr` + `ports["22/tcp"]`) and proxy (`ssh_host:ssh_port`, took ~30 s to accept). Prefer direct.
+- Hosts can fail during startup and stay in `loading` forever while billing (seen: `docker_build() error writing dockerfile`, twice on the same machine). `wait_until` fails fast on such errors; **deploy retries must destroy the instance and exclude that `machine_id`**, not just the offer id.
+- Logs: `PUT /api/v0/instances/request_logs/{id}/` returns a presigned `result_url`, fetched without the auth header after a short delay.
+
 ### 4.5 Access path
 
 Default: **SSH tunnel**. Engine binds `127.0.0.1:<port>` inside the container; CLI runs

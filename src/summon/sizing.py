@@ -108,6 +108,17 @@ def estimate(
     )
 
 
+def per_gpu_vram_gib(
+    e: Estimate, num_gpus: int, mem_fraction: float = DEFAULT_MEM_FRACTION
+) -> float:
+    """VRAM each GPU needs when weights and KV cache are split across ``num_gpus``
+    (tensor parallelism); the overhead is paid on every GPU."""
+    if num_gpus <= 1:
+        return e.vram_gib
+    shared = e.weights_gib * ACTIVATION_FACTOR + e.kv_gib
+    return (shared / num_gpus + e.overhead_gib) / mem_fraction
+
+
 def max_context(
     vram_gib: float,
     weights_bytes: int,

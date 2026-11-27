@@ -77,3 +77,67 @@ def test_models_search_no_results(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "search_models", lambda q, **kw: [])
     result = runner.invoke(app, ["models", "search", "zzz"])
     assert result.exit_code == 1
+
+
+def _store_vast_key() -> None:
+    from summon.core import secrets
+    from summon.core.secrets import Secret
+
+    secrets.put(Secret.VAST_API_KEY, "vast-key-for-tests")
+
+
+def test_gpus_search_requires_key() -> None:
+    result = runner.invoke(app, ["gpus", "search", "--vram", "24"])
+    assert result.exit_code == 1
+    assert "summon init" in result.output
+
+
+def test_gpus_search_lists_offers() -> None:
+    import httpx
+    import respx
+
+    from summon.providers.vast.client import BASE_URL
+
+    _store_vast_key()
+    offer = {"id": 55, "gpu_name": "RTX 4090", "gpu_ram": 24564, "dph_total": 0.35}
+    with respx.mock:
+        route = respx.post(f"{BASE_URL}/bundles/").mock(
+            return_value=httpx.Response(200, json={"offers": [offer]})
+        )
+        result = runner.invoke(app, ["gpus", "search", "--vram", "24", "--gpu", "RTX 4090"])
+    assert result.exit_code == 0, result.output
+    assert "RTX 4090" in result.output and "$0.350" in result.output
+    import json as _json
+
+    assert _json.loads(route.calls.last.request.content)["gpu_name"] == {"in": ["RTX 4090"]}
+
+
+def test_vast_instances_and_destroy_yes() -> None:
+    import httpx
+    import respx
+
+    from summon.providers.vast.client import BASE_URL, ROOT_URL
+
+    _store_vast_key()
+    inst = {
+        "id": 9,
+        "label": "summon:x",
+        "actual_status": "running",
+        "gpu_name": "RTX 3090",
+        "dph_total": 0.2,
+    }
+    with respx.mock:
+        respx.get(f"{ROOT_URL}/api/v1/instances/").mock(
+            return_value=httpx.Response(200, json={"instances": [inst], "next_token": None})
+        )
+        respx.get(f"{BASE_URL}/instances/9/").mock(
+            return_value=httpx.Response(200, json={"instances": inst})
+        )
+        destroy = respx.delete(f"{BASE_URL}/instances/9/").mock(
+            return_value=httpx.Response(200, json={"success": True})
+        )
+        listing = runner.invoke(app, ["vast", "instances"])
+        gone = runner.invoke(app, ["vast", "destroy", "9", "--yes"])
+    assert listing.exit_code == 0 and "summon:x" in listing.output
+    assert gone.exit_code == 0 and "Destroyed 9" in gone.output
+    assert destroy.called
