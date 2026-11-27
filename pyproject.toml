@@ -10,6 +10,7 @@ requires-python = ">=3.11"
 dependencies = [
     "flatlatex>=0.15",
     "httpx>=0.29.0",
+    "httpx2>=2.16.2",
     "huggingface-hub>=2.5.0",
     "keyring>=25.7.0",
     "openai>=3.60.0",
@@ -20,6 +21,7 @@ dependencies = [
     "pylatexenc>=2.11",
     "questionary>=2.1.1",
     "rich>=15.0.0",
+    "tomli-w>=1.2.0",
     "typer>=0.29.3",
 ]
 

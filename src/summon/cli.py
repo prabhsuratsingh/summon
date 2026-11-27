@@ -1,15 +1,22 @@
 """Command-line entry point.
 
-Phase 0 only wires up the command surface. Each command names the build phase
-that implements it (see PLAN.md, section 5).
+Commands not built yet name the phase that implements them (see PLAN.md, section 5).
 """
 
-from typing import Annotated
+import functools
+from collections.abc import Callable
+from typing import Annotated, ParamSpec, TypeVar
 
+import keyring
 import typer
 from rich.console import Console
+from rich.table import Table
 
 from summon import __version__
+from summon.core import config, paths
+from summon.core.errors import SummonError
+from summon.ui import init_wizard
+from summon.ui.prompts import Aborted, QuestionaryPrompter
 
 app = typer.Typer(
     name="summon",
@@ -17,7 +24,32 @@ app = typer.Typer(
     no_args_is_help=False,
     add_completion=False,
 )
+config_app = typer.Typer(help="View and change settings.", no_args_is_help=True)
+app.add_typer(config_app, name="config")
+
 console = Console()
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def friendly_errors(func: Callable[P, R]) -> Callable[P, R]:
+    """Show SummonError and cancelled prompts as one-line messages, not tracebacks."""
+
+    @functools.wraps(func)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return func(*args, **kwargs)
+        except SummonError as exc:
+            console.print(f"[red]Error:[/] {exc.message}")
+            if exc.hint:
+                console.print(f"[dim]{exc.hint}[/]")
+            raise typer.Exit(code=1) from exc
+        except (Aborted, KeyboardInterrupt) as exc:
+            console.print("[yellow]Cancelled.[/]")
+            raise typer.Exit(code=130) from exc
+
+    return wrapper
 
 
 def _not_yet(phase: int) -> None:
@@ -51,10 +83,78 @@ def main(
         console.print("The interactive menu arrives in a later phase. Try [cyan]summon --help[/].")
 
 
+# --------------------------------------------------------------------------- init
+
+
 @app.command()
-def init() -> None:
-    """Set up credentials: Vast.ai API key, SSH key, Hugging Face token."""
-    _not_yet(1)
+@friendly_errors
+def init(
+    check: Annotated[
+        bool, typer.Option("--check", help="Validate stored credentials without prompting.")
+    ] = False,
+) -> None:
+    """Set up credentials: Vast.ai API key, Hugging Face token, SSH key."""
+    if check:
+        results = init_wizard.run_check()
+        init_wizard.print_check(console, results)
+        if not all(r.ok for r in results):
+            raise typer.Exit(code=1)
+        return
+    init_wizard.run_init(console, QuestionaryPrompter())
+
+
+# --------------------------------------------------------------------------- config
+
+
+@config_app.command("show")
+@friendly_errors
+def config_show() -> None:
+    """Show all settings (environment overrides applied)."""
+    effective = config.load()
+    defaults = config.defaults()
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("Key")
+    table.add_column("Value")
+    table.add_column("Default", style="dim")
+    for key in config.all_keys():
+        value = config.get_value(effective, key)
+        default = config.get_value(defaults, key)
+        table.add_row(key, _fmt(value), _fmt(default))
+    console.print(table)
+    console.print(f"[dim]File: {paths.config_file()}[/]")
+
+
+@config_app.command("get")
+@friendly_errors
+def config_get(key: Annotated[str, typer.Argument(help="Dotted key, e.g. chat.math")]) -> None:
+    """Print one setting."""
+    console.print(_fmt(config.get_value(config.load(), key)))
+
+
+@config_app.command("set")
+@friendly_errors
+def config_set(
+    key: Annotated[str, typer.Argument(help="Dotted key, e.g. chat.math")],
+    value: Annotated[str, typer.Argument(help="New value; 'none' resets to the default.")],
+) -> None:
+    """Change one setting in the config file."""
+    updated = config.set_value(key, value)
+    console.print(f"{key} = {_fmt(config.get_value(updated, key))}")
+
+
+@config_app.command("path")
+def config_path() -> None:
+    """Show where summon keeps its files."""
+    console.print(f"Config file : {paths.config_file()}")
+    console.print(f"Data dir    : {paths.data_dir()}")
+    console.print(f"Secrets     : {type(keyring.get_keyring()).__name__} (service 'summon')")
+
+
+def _fmt(value: object) -> str:
+    return "-" if value is None else str(value)
+
+
+# --------------------------------------------------------------------------- later phases
 
 
 @app.command()

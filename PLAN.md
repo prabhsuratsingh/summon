@@ -91,7 +91,7 @@ Deploying…  ✓ instance created  ✓ image pulled  ◐ downloading weights 41
 | CLI framework | `typer` | Subcommands with type hints |
 | Rich terminal output | `rich` | Tables, progress, Markdown, Live |
 | Interactive prompts | `questionary` (select/confirm/autocomplete) + `prompt_toolkit` (chat REPL, toolbar) | Fuzzy search lists; real REPL features |
-| HTTP | `httpx` (async) | Vast REST API, health checks |
+| HTTP | `httpx` (sync client; simple to reason about, polling uses short sleeps) | Vast REST API, health checks |
 | Vast.ai | Thin own client over REST (`https://console.vast.ai/api/v0/`), optionally `vastai-sdk` for reference | Full control over query + error handling |
 | Hugging Face | `huggingface_hub` (`HfApi`) | Search, model info, file list, token validation |
 | Chat client | `openai` SDK with `base_url` | All engines speak OpenAI-compatible API |
