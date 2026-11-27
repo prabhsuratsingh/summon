@@ -1,0 +1,405 @@
+# summon — Implementation Plan
+
+An interactive Python CLI (managed with `uv`) that, in one workflow:
+
+1. stores credentials (Vast.ai API key, SSH key, Hugging Face token),
+2. lets the user search Hugging Face for a model,
+3. picks a compatible serving engine (vLLM, SGLang, Ollama, llama.cpp),
+4. lets the user pick a Vast.ai GPU offer that fits the model,
+5. deploys the engine + model on that GPU,
+6. opens a chat REPL against it, with message history, live cost and credit tracking, and readable math,
+7. tears everything down safely.
+
+**Name:** the command and package are `summon` (`summon deploy`, `summon chat`).
+**Distribution:** not published to PyPI. Users install straight from the git repository with
+`uv tool install git+<repo-url>` (upgrade: `uv tool upgrade summon`).
+
+> Background reading: the companion doc "How LLM Serving & Inference Works" explains every concept used below
+> (VRAM sizing, quantization, engines, OpenAI-compatible API, tunnels).
+
+---
+
+## 1. User experience
+
+### 1.1 Commands
+
+Running `summon` with no arguments opens an interactive main menu. Every menu item is also a direct subcommand for scripting.
+
+| Command | What it does |
+| --- | --- |
+| `summon` | Main menu: Deploy new model / Chat with running deployment / Deployments / Credits / Settings / Quit |
+| `summon init` | Credentials wizard (Vast key, SSH key, HF token); validates each one live |
+| `summon deploy` | Full wizard: model search → engine → GPU → confirm cost → deploy → chat |
+| `summon chat [NAME]` | Open the REPL against a running deployment (reopens the tunnel if needed) |
+| `summon ls` | List deployments: model, engine, GPU, status, uptime, $/hr, cost so far |
+| `summon status NAME` | Detailed status + last log lines |
+| `summon logs NAME [-f]` | Stream engine logs from the instance |
+| `summon destroy NAME` | Destroy instance (confirm), stop billing |
+| `summon credits` | Vast balance, current burn rate, estimated hours left |
+| `summon history [list/show/export/delete]` | Saved conversations |
+| `summon models search QUERY` | Non-interactive HF search (table output) |
+| `summon gpus search --vram 24` | Non-interactive Vast offer search |
+| `summon config [get/set]` | Defaults (budget cap, idle timeout, default engine...) |
+
+### 1.2 The deploy wizard, screen by screen
+
+```
+Step 1/4  Model
+  Search: qwen 7b instruct▌
+  ┌───────────────────────────────────────┬────────┬────────┬───────────┬────────┐
+  │ Repo                                  │ Params │ Format │ Downloads │ Gated  │
+  │ Qwen/Qwen2.5-7B-Instruct              │ 7.6B   │ BF16   │ 2.1M      │ no     │
+  │ Qwen/Qwen2.5-7B-Instruct-AWQ          │ 7.6B   │ AWQ 4b │ 310k      │ no     │
+  │ bartowski/Qwen2.5-7B-Instruct-GGUF    │ 7.6B   │ GGUF   │ 95k       │ no     │
+  └───────────────────────────────────────┴────────┴────────┴───────────┴────────┘
+  (GGUF repo → then pick a file: Q4_K_M 4.7 GB / Q5_K_M 5.4 GB / Q8_0 8.1 GB)
+
+Step 2/4  Engine
+  > vLLM     (recommended for safetensors, API key auth)
+    SGLang   (fastest for multi-turn chat)
+  Context length: 16384   ← default chosen by sizing; editable
+
+Step 3/4  GPU    needs ≥ 22 GB VRAM, ≥ 45 GB disk
+  ┌───┬───────────┬──────┬────────┬────────┬────────┬─────────┐
+  │ # │ GPU       │ VRAM │ $/hr   │ Reliab │ Down   │ Region  │
+  │ 1 │ 1x 4090   │ 24GB │ (live) │ 0.995  │ 2.1 Gb │ US      │
+  │ 2 │ 1x L40S   │ 48GB │ (live) │ 0.991  │ 1.0 Gb │ EU      │
+  └───┴───────────┴──────┴────────┴────────┴────────┴─────────┘
+
+Step 4/4  Confirm
+  Qwen2.5-7B-Instruct · vLLM · 1x 4090 · $X.XX/hr · balance $Y (≈ N hours)
+  Auto-destroy after 30 min idle: yes     Proceed? [y/N]
+
+Deploying…  ✓ instance created  ✓ image pulled  ◐ downloading weights 41%  ○ loading  ○ ready
+```
+
+### 1.3 Chat REPL
+
+- Streaming output rendered as Markdown (Rich `Live`); when a reply finishes, it is redrawn once with LaTeX math converted to Unicode (see 4.9).
+- Status bar (prompt_toolkit bottom toolbar): `model · engine · GPU · 42 tok/s · ctx 3.1k/16k · session $0.27 · balance $18.40`.
+- Slash commands: `/help /new /system <text> /temp <x> /max <n> /math unicode|raw /history /load <id> /save /export md|json /cost /model /logs /exit`.
+- Multi-line input (Esc+Enter or `"""`), arrow-key input history, Ctrl+C cancels the current generation (not the app).
+- On `/exit`: ask “Destroy the instance now? [Y/n]” (default yes unless `--keep`).
+
+---
+
+## 2. Tech stack
+
+| Concern | Choice | Why |
+| --- | --- | --- |
+| Packaging / env | `uv` (`uv init --package`), `src/` layout, entry point `summon` | Fast, lockfile, `uv tool install .` for users |
+| CLI framework | `typer` | Subcommands with type hints |
+| Rich terminal output | `rich` | Tables, progress, Markdown, Live |
+| Interactive prompts | `questionary` (select/confirm/autocomplete) + `prompt_toolkit` (chat REPL, toolbar) | Fuzzy search lists; real REPL features |
+| HTTP | `httpx` (async) | Vast REST API, health checks |
+| Vast.ai | Thin own client over REST (`https://console.vast.ai/api/v0/`), optionally `vastai-sdk` for reference | Full control over query + error handling |
+| Hugging Face | `huggingface_hub` (`HfApi`) | Search, model info, file list, token validation |
+| Chat client | `openai` SDK with `base_url` | All engines speak OpenAI-compatible API |
+| Math rendering | `flatlatex` (LaTeX math → Unicode), `pylatexenc` as fallback | Readable math in any terminal, no TeX install |
+| Secrets | `keyring` (Windows Credential Manager / macOS Keychain), fallback to `0600` file | Never store tokens in plain config |
+| Config / models | `pydantic` + `pydantic-settings`, TOML config | Validation, env overrides |
+| Paths | `platformdirs` | Correct config/data dirs per OS |
+| Local DB | `sqlite3` (stdlib) | Deployments, conversations, cost ledger |
+| SSH | System `ssh` binary via `subprocess` (OpenSSH ships with Windows 10+); `paramiko` only for key generation if needed | Simplest reliable tunnel: `ssh -N -L` |
+| Tests | `pytest`, `pytest-asyncio`, `respx` (mock httpx) | Offline unit tests |
+| Lint / types | `ruff`, `mypy` (or `pyright`) | |
+
+---
+
+## 3. Architecture
+
+```
+src/summon/
+├── __init__.py
+├── __main__.py              # python -m summon
+├── cli.py                   # Typer app, wires commands to services
+├── ui/
+│   ├── menus.py             # main menu, wizard steps (questionary)
+│   ├── tables.py            # Rich renderers for models / offers / deployments
+│   └── progress.py          # deploy progress view
+├── core/
+│   ├── config.py            # Settings (pydantic-settings), config.toml
+│   ├── secrets.py           # keyring get/set/delete, validation hooks
+│   ├── paths.py             # platformdirs
+│   ├── db.py                # sqlite schema + migrations
+│   └── errors.py            # typed exceptions → friendly messages
+├── hub/
+│   ├── search.py            # HfApi.list_models wrapper, filters
+│   └── inspect.py           # model_info: params, format, gated, config.json, GGUF files
+├── sizing.py                # VRAM + disk estimation, context-length suggestion
+├── engines/
+│   ├── base.py              # Engine protocol
+│   ├── vllm.py
+│   ├── sglang.py
+│   ├── ollama.py
+│   ├── llamacpp.py
+│   └── registry.py          # compatible_engines(model) → ranked list
+├── providers/
+│   └── vast/
+│       ├── client.py        # REST: offers, create, show, destroy, logs, user, ssh keys
+│       ├── query.py         # build offer search query from requirements
+│       └── models.py        # Offer, Instance pydantic models
+├── deploy/
+│   ├── orchestrator.py      # state machine (below)
+│   ├── tunnel.py            # spawn/monitor/kill `ssh -N -L`
+│   ├── health.py            # poll readiness endpoint
+│   └── reconcile.py         # sync local DB with Vast instances on startup
+├── chat/
+│   ├── repl.py              # prompt_toolkit loop, slash commands
+│   ├── session.py           # message list, token accounting, streaming call
+│   ├── render.py            # Markdown + math rendering (math delimiter detection, Unicode conversion)
+│   └── history.py           # persist/load/export conversations
+└── billing.py               # balance, burn rate, per-deployment cost ledger, budget guard
+tests/
+```
+
+### 3.1 Engine abstraction (the key extension point)
+
+```python
+class Engine(Protocol):
+    name: str                      # "vllm"
+    image: str                     # "vllm/vllm-openai:latest"
+    port: int                      # 8000
+    supports_formats: set[str]     # {"safetensors", "awq", "gptq", "fp8"}
+    supports_api_key: bool
+
+    def is_compatible(self, model: ModelInfo) -> Compat: ...       # ok / warn(reason) / no(reason)
+    def onstart_script(self, spec: DeploySpec) -> str: ...         # bash run on the instance
+    def env(self, spec: DeploySpec) -> dict[str, str]: ...         # HF_TOKEN, SERVER_API_KEY, ...
+    def health_path(self) -> str: ...                              # "/health" or "/api/tags"
+    def openai_base_path(self) -> str: ...                         # "/v1"
+    def served_model_name(self, spec: DeploySpec) -> str: ...      # what to put in "model"
+    def progress_from_log(self, line: str) -> Phase | None: ...    # map log lines → UI phases
+```
+
+Adding a new engine = one file + registry entry. Unit-test each engine's generated command.
+
+Example `onstart_script` for vLLM (Vast runs it at container start in SSH mode, which replaces the image entrypoint):
+
+```bash
+#!/bin/bash
+mkdir -p /workspace/logs
+nohup vllm serve "$MODEL_ID" \
+  --host 127.0.0.1 --port 8000 \
+  --api-key "$SERVER_API_KEY" \
+  --max-model-len "$MAX_LEN" \
+  --gpu-memory-utilization 0.90 \
+  --tensor-parallel-size "$TP" \
+  > /workspace/logs/engine.log 2>&1 &
+```
+
+Binding to `127.0.0.1` means the engine is reachable only through the SSH tunnel.
+
+### 3.2 Deploy state machine
+
+```
+PLANNED → CREATING → BOOTING → PULLING_IMAGE → DOWNLOADING → LOADING → READY → (DESTROYING → DESTROYED)
+                         ↘──────────────── FAILED (any step) ────────────────↗
+```
+
+- **CREATING**: `PUT /asks/{offer_id}/` with image, disk, env, onstart, `runtype: ssh`, label `summon:<deployment-id>`.
+- **BOOTING / PULLING_IMAGE**: poll `GET /instances/{id}` (`actual_status`, `status_msg`) every 5 s.
+- **DOWNLOADING / LOADING**: once SSH is up, tail `/workspace/logs/engine.log` over SSH; `progress_from_log` maps lines to phases.
+- **READY**: tunnel open and `GET localhost:<port>/health` returns 200 and `/v1/models` lists the model.
+- **Timeouts** per phase (e.g. 20 min image pull, 30 min download): on timeout or fatal log pattern (`CUDA out of memory`, `401 Client Error`, `not supported`), show the last 40 log lines and offer: retry / pick another GPU / destroy.
+- **Ctrl+C during deploy**: ask “Destroy the instance? [Y/n]” — never leave orphaned paid instances silently.
+
+Every transition is written to SQLite, so `summon ls` and a crashed session can resume.
+
+### 3.3 Local data (SQLite)
+
+```sql
+deployments(id, name, model_id, model_file, engine, offer_id, instance_id, gpu_name, num_gpus,
+            dph, ssh_host, ssh_port, local_port, server_api_key_ref, status, created_at,
+            ready_at, destroyed_at, last_activity_at)
+conversations(id, deployment_id, model_id, title, system_prompt, created_at, updated_at)
+messages(id, conversation_id, role, content, prompt_tokens, completion_tokens, created_at)
+cost_events(id, deployment_id, kind, amount_usd, at)        -- hourly snapshots + final
+```
+
+Conversations are tied to a model id, not an instance, so you can continue a chat on a new deployment of the same model.
+
+---
+
+## 4. Feature specs
+
+### 4.1 Credentials (`summon init`)
+
+| Credential | How obtained | Validation |
+| --- | --- | --- |
+| Vast API key | Paste from console.vast.ai → Account → API keys | `GET /users/current/` returns 200; show email + balance |
+| SSH key | Detect `~/.ssh/id_ed25519(.pub)`; offer to generate a dedicated `~/.ssh/summon_ed25519` | Upload public key via Vast `POST /ssh/` if not already registered (list existing first) |
+| HF token | Paste from huggingface.co/settings/tokens (read scope) | `HfApi().whoami(token)` |
+| Server API key | Auto-generated per deployment (`secrets.token_urlsafe(32)`) | — |
+
+Secrets go to `keyring` under service `summon`. Config file stores only non-secret defaults. Env vars `VAST_API_KEY`, `HF_TOKEN` override for CI.
+
+### 4.2 Model search
+
+- `HfApi.list_models(search=q, pipeline_tag="text-generation", sort="downloads", limit=50, full=False)`; extra filter toggles: instruct-only, GGUF-only, exclude gated.
+- On selection, `model_info(repo, files_metadata=True)` to get: safetensors parameter count, file sizes, `gated`, `config.json` (layers, kv heads, head dim, max position embeddings, `quantization_config`), and GGUF file list.
+- Gated + user hasn't accepted → stop with the licence URL **before** renting anything (check by requesting `config.json` with the token).
+- Cache search results for 10 min to keep the UI snappy.
+
+### 4.3 Sizing (`sizing.py`)
+
+```
+weights_gb   = total file size of the chosen weights (exact; better than params × bytes)
+kv_per_token = 2 × layers × kv_heads × head_dim × kv_bytes (2 for fp16)
+kv_gb        = kv_per_token × context_len × expected_concurrent_seqs (default 1-2 for a personal CLI)
+vram_needed  = (weights_gb × 1.1 + kv_gb + 2 GB overhead) / 0.90        # engine memory fraction
+disk_needed  = weights_gb × 1.2 + engine_image_gb + 10 GB
+```
+
+- Suggest the largest context ≤ model max that fits the chosen GPU; let the user override.
+- If nothing single-GPU fits: suggest quantized alternatives (search `<repo> AWQ` / `GGUF`) or multi-GPU (`num_gpus` 2/4/8 with tensor parallel size = num_gpus; TP must divide attention heads).
+
+### 4.4 GPU selection (Vast offers)
+
+Build query from sizing:
+
+```json
+{
+  "gpu_ram":      {"gte": <vram_per_gpu_mb>},
+  "num_gpus":     {"eq": 1},
+  "disk_space":   {"gte": <disk_gb>},
+  "reliability2": {"gte": 0.98},
+  "inet_down":    {"gte": 500},
+  "cuda_max_good":{"gte": <engine min cuda>},
+  "verified":     {"eq": true},
+  "rentable":     {"eq": true},
+  "type": "on-demand",
+  "order": [["dph_total", "asc"]]
+}
+```
+
+- Show top 20 with GPU, count, VRAM, $/hr (live), reliability, download speed, region, DLPerf.
+- Toggles: interruptible (cheaper, warn), region, min reliability, multi-GPU.
+- Verify field names against current Vast API docs during Phase 3; isolate them in `query.py`.
+
+### 4.5 Access path
+
+Default: **SSH tunnel**. Engine binds `127.0.0.1:<port>` inside the container; CLI runs
+`ssh -i <key> -p <ssh_port> -N -L <local_port>:127.0.0.1:<port> -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 root@<ssh_host>`.
+Pick a free local port; restart the tunnel automatically if it dies; kill it on exit.
+
+Optional (later): direct public port with engine `--api-key` (not allowed for Ollama).
+
+### 4.6 Chat
+
+- `ChatSession` keeps `messages: list[dict]`; sends full history each turn with `stream=True, stream_options={"include_usage": True}`.
+- Context guard: when `prompt_tokens` approaches `max_model_len - max_tokens`, warn and offer `/compact` (drop oldest turns, keep system prompt) — summarization can come later.
+- Persist every message to SQLite immediately (crash-safe).
+- Metrics: TTFT, tokens/sec, tokens per turn; shown in toolbar.
+- Update `last_activity_at` on each turn (feeds idle auto-destroy).
+
+### 4.7 Credits & cost
+
+- Balance: `GET /users/current/` (credit field) — refresh every 60 s in REPL toolbar, and on `credits`.
+- Session cost (estimate): `dph_total × hours since instance start`, per deployment; summed in `summon ls`.
+- Burn rate: sum of `dph` of all running summon instances → "≈ N hours of credit left".
+- Guards: confirm screen shows cost; configurable `budget.max_dph` and `budget.min_balance` (refuse/warn); warn at balance < $X.
+- Idle auto-destroy: while the CLI is running, a background task destroys after `idle_timeout` (default 30 min). Also set an on-instance watchdog in the onstart script (self-shutdown via Vast API after N hours) as a safety net if the laptop disconnects — optional, Phase 6.
+
+### 4.8 Reconcile & safety
+
+- On every start: list Vast instances with label prefix `summon:`; mark DB entries destroyed if gone; adopt unknown labelled instances; print a banner if anything is running and billing.
+- On exit with running instances: reminder with cost/hour.
+- Never print secrets; redact tokens from logs and error messages.
+
+### 4.9 Math rendering (`chat/render.py`)
+
+Models reply in Markdown with math written as LaTeX. Rich renders the Markdown; math is converted separately.
+
+| Mode | Output | Status |
+| --- | --- | --- |
+| `unicode` (**default**) | `\frac{a}{b} + \alpha^2 \le \sum_{i=1}^n x_i` → `a/b + α² ≤ ∑ᵢ₌₁ⁿ xᵢ` | v1 |
+| `raw` | LaTeX source, syntax-highlighted as inline code / code block | v1 (fallback + user choice) |
+| `image`, `browser` | Typeset PNG inline (Sixel/Kitty/iTerm) or KaTeX HTML page | Later idea (section 9) |
+
+Pipeline per assistant message:
+
+1. **While streaming**: render plain Markdown only; partial LaTeX (`$\frac{a}{`) cannot be converted.
+2. **On completion**: split text into Markdown and math segments by delimiters `$$…$$`, `\[…\]` (display) and `$…$`, `\(…\)` (inline).
+   Skip anything inside code spans / fenced code blocks; treat `$` followed by a digit and a space (e.g. `$5 and $10`) as currency, not math.
+3. Convert each math segment with `flatlatex`; if it raises or leaves unsupported commands, try `pylatexenc`; if that fails, show the segment in `raw` mode.
+4. Display math → its own centered line; inline math → substituted in place. Re-render the message in the same `Live` region.
+5. History stores the **original** text, so `/export` and `/math raw` always have the exact LaTeX.
+
+Configuration: `chat.math = "unicode"` in `config.toml`, `--math unicode|raw` flag on `summon chat`, `/math` to switch mid-session (re-renders the last reply).
+System prompt suffix: “Write math in LaTeX using `$…$` for inline and `$$…$$` for display.” (keeps delimiter detection reliable).
+
+Known limits of `unicode`: fractions become `a/b`, matrices and multi-line alignments stay hard to read, and only some letters have Unicode sub/superscripts (falls back to `_(…)` / `^(…)`).
+
+---
+
+## 5. Build phases
+
+Each phase ends with something you can run.
+
+| Phase | Deliverable | Done when |
+| --- | --- | --- |
+| **0. Scaffold** | `uv init --package summon`, deps, Typer app, `summon --version`, ruff/pytest config | `uv run summon --help` works |
+| **1. Config & secrets** | `paths`, `config`, `secrets`, `init` wizard with live validation | `summon init` stores + validates all three credentials |
+| **2. Hugging Face** | search, inspect, GGUF file picker, gated check, `sizing.py` with tests | `summon models search qwen` shows table with VRAM estimate |
+| **3. Vast client** | offers search, create, show, destroy, logs, user, ssh keys; `gpus search` | Manually rent + destroy a cheap instance from the CLI |
+| **4. First deploy (vLLM only)** | engine abstraction, vLLM adapter, orchestrator, tunnel, health, progress UI | `summon deploy` gets Qwen2.5-0.5B-Instruct to READY and `curl` works through tunnel |
+| **5. Chat REPL** | session, streaming, slash commands, SQLite history, toolbar, Unicode math rendering | Multi-turn chat with saved history, reload with `/load`; math replies render as Unicode, `/math raw` shows source |
+| **6. Cost & safety** | balance, burn rate, budget guards, idle auto-destroy, reconcile, Ctrl+C handling | No path leaves an instance running without the user being told |
+| **7. More engines** | SGLang, Ollama, llama.cpp adapters + auto-recommendation | Same model deploys on each compatible engine |
+| **8. Polish** | multi-GPU / TP, interruptible offers, export, `--json` output, README, `uv tool install` | A new user installs and chats in < 15 min of their time |
+
+Suggested first test model: `Qwen/Qwen2.5-0.5B-Instruct` (≈1 GB, ungated, runs on any GPU) — fast cycles, cents per test.
+
+---
+
+## 6. Testing strategy
+
+- **Unit (offline)**: sizing math against hand-computed examples; engine command/env generation (snapshot tests); Vast query builder; log-line → phase mapping; slash-command parsing; math rendering (delimiter splitting, currency `$` not treated as math, code blocks untouched, fallback chain unicode → raw) with golden-output tests.
+- **HTTP mocks**: `respx` fixtures for Vast and engine endpoints (create → booting → running; OOM failure; 401 gated failure).
+- **Fake engine**: tiny local FastAPI server that imitates `/v1/chat/completions` streaming, so the REPL is testable without a GPU.
+- **E2E (manual, costs money)**: `scripts/smoke.py` deploys 0.5B model on cheapest offer per engine, sends one message, destroys. Run before releases.
+
+---
+
+## 7. Risks & mitigations
+
+| Risk | Mitigation |
+| --- | --- |
+| Orphaned instances burning credit | Labels + reconcile on start, idle auto-destroy, exit prompts, optional on-instance watchdog |
+| Slow cold starts (large images, slow hosts) | Filter by `inet_down`; show phase progress + ETA; consider Vast templates with cached images later |
+| Model doesn't fit / OOM at load | Conservative sizing, detect `out of memory` in logs, suggest smaller context or bigger GPU |
+| Engine doesn't support architecture | Warn from `config.json` `architectures`; detect "not supported" in logs; fall back to other engine |
+| Gated model 401 after renting | Pre-check access with token before renting |
+| Vast API changes | All endpoints/fields in `providers/vast/`; contract tests against recorded responses |
+| Windows quirks (ssh, colors, keyring) | Use system OpenSSH, Rich handles colors, test on Windows early (your dev machine is Windows) |
+| Exposed endpoints | Bind engine to 127.0.0.1, SSH tunnel only by default |
+
+---
+
+## 8. Getting started (Phase 0 commands)
+
+```bash
+cd cloud-llm-tool
+uv init --package --name summon .
+uv add typer rich questionary prompt_toolkit httpx openai huggingface_hub keyring \
+       pydantic pydantic-settings platformdirs flatlatex pylatexenc
+uv add --dev pytest pytest-asyncio respx ruff mypy
+uv run summon --help
+```
+
+`pyproject.toml` entry point:
+
+```toml
+[project.scripts]
+summon = "summon.cli:app"
+```
+
+## 9. Later ideas
+
+- Multiple simultaneous deployments, switch with `/model`.
+- Extra math modes: `image` (matplotlib mathtext → PNG shown inline via Sixel/Kitty/iTerm, auto-detected; Windows Terminal 1.22+ and VS Code terminal support it) and `browser` (`/render` opens the reply as a KaTeX HTML page).
+- Expose the tunnelled endpoint for other local tools (`summon serve-local` → print `OPENAI_BASE_URL`).
+- Other providers (RunPod, Lambda) behind the same `providers/` interface.
+- Persistent volume to cache weights between deployments.
+- LoRA adapters, embeddings models, vision models.
