@@ -111,9 +111,9 @@ def test_vllm_failures_from_log() -> None:
 
 def test_registry() -> None:
     assert registry.get("vllm").name == "vllm"
-    with pytest.raises(SummonError, match="Phase 7"):
-        registry.get("sglang")
+    assert registry.get("llama.cpp").name == "llamacpp"  # alias
+    assert set(registry.ENGINES) == {"vllm", "sglang", "llamacpp", "ollama"}
     with pytest.raises(SummonError, match="Unknown"):
         registry.get("nope")
-    verdicts = registry.compatible(details(fmt="gguf"))
-    assert verdicts and not verdicts[0][1].ok
+    safetensors = [e.name for e, v in registry.compatible(details()) if v.ok]
+    assert safetensors == ["vllm", "sglang"]  # vLLM recommended

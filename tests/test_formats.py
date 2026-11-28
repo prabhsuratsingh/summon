@@ -54,5 +54,5 @@ def test_is_instruct() -> None:
 
 def test_suggested_engines() -> None:
     assert formats.suggested_engines("safetensors") == ["vllm", "sglang"]
-    assert formats.suggested_engines("gguf") == ["ollama", "llamacpp"]
+    assert formats.suggested_engines("gguf") == ["llamacpp", "ollama"]
     assert formats.suggested_engines("unsupported") == []

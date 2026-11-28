@@ -30,9 +30,9 @@ from summon.deploy.orchestrator import (
     watchdog_status,
 )
 from summon.engines import registry
-from summon.engines.base import DeploySpec, Engine, Phase
+from summon.engines.base import Compat, DeploySpec, Engine, Phase
 from summon.hub import client as hub_client
-from summon.hub.inspect import Access, ModelDetails, inspect_model
+from summon.hub.inspect import Access, GgufVariant, ModelDetails, inspect_model
 from summon.providers.vast.client import OfferUnavailableError, VastClient
 from summon.providers.vast.models import Offer
 from summon.providers.vast.query import OfferQuery
@@ -54,6 +54,7 @@ class DeployOptions:
     countries: list[str] = field(default_factory=list)
     max_price: float | None = None
     offer_id: int | None = None
+    variant: str | None = None  # GGUF quantization, e.g. Q4_K_M
     yes: bool = False  # no prompts: cheapest offer, auto-retry, keep defaults
     keep: bool = False  # leave the instance running at the end
 
@@ -66,6 +67,18 @@ class Plan:
     vram_per_gpu: float
     disk_gib: float
     num_gpus: int
+    variant: GgufVariant | None = None  # the GGUF file(s), for llama.cpp/Ollama
+
+    @property
+    def served_name(self) -> str:
+        return self.engine.served_name(
+            self.details.repo_id, self.variant.label if self.variant else None
+        )
+
+    @property
+    def model_label(self) -> str:
+        suffix = f" {self.variant.label}" if self.variant else ""
+        return f"{self.details.repo_id}{suffix}"
 
 
 InspectFn = Callable[[str], ModelDetails]
@@ -91,27 +104,77 @@ def load_model(repo_id: str, inspect: InspectFn = inspect_model) -> ModelDetails
     return details
 
 
+def select_variant(
+    prompter: Prompter, details: ModelDetails, opts: DeployOptions
+) -> GgufVariant | None:
+    """The GGUF file to serve: ``--variant``, else the Q4_K_M-ish default (``--yes``), else ask."""
+    if details.fmt != "gguf":
+        if opts.variant:
+            raise SummonError("--variant only applies to GGUF repos")
+        return None
+    if not details.gguf_variants:
+        raise SummonError(f"No usable GGUF files in {details.repo_id}")
+    if opts.variant:
+        return details.variant(opts.variant)
+    if opts.yes:
+        default = details.default_variant()
+        assert default is not None
+        return default
+    return model_picker.choose_variant(prompter, details)
+
+
+def _verdict(engine: Engine, details: ModelDetails, variant: GgufVariant | None) -> Compat:
+    model = engine.compatibility(details)
+    if not model.ok:
+        return model
+    file = registry.variant_compatibility(engine, variant)
+    if not file.ok:
+        return file
+    return Compat(True, warning="; ".join(w for w in (model.warning, file.warning) if w))
+
+
 def choose_engine(
-    console: Console, prompter: Prompter, details: ModelDetails, opts: DeployOptions
+    console: Console,
+    prompter: Prompter,
+    details: ModelDetails,
+    opts: DeployOptions,
+    variant: GgufVariant | None = None,
 ) -> Engine:
+    """``--engine``, else ask (recommended first, `deploy.default_engine` preselected)."""
     if opts.engine:
         engine = registry.get(opts.engine)
-        verdict = engine.compatibility(details)
+        verdict = _verdict(engine, details, variant)
         if not verdict.ok:
             raise SummonError(f"{engine.label} cannot serve {details.repo_id}", hint=verdict.reason)
-        usable = [(engine, verdict)]
     else:
-        verdicts = registry.compatible(details)
+        verdicts = [(e, _verdict(e, details, variant)) for e, _ in registry.compatible(details)]
         usable = [(e, v) for e, v in verdicts if v.ok]
         if not usable:
-            reason = verdicts[0][1].reason if verdicts else "no engine available"
-            raise SummonError(f"No available engine can serve {details.repo_id}", hint=reason)
-    if len(usable) == 1 or opts.yes:
-        engine, verdict = usable[0]
-    else:
-        name = prompter.select("Engine:", [(e.label, e.name) for e, _ in usable])
+            reasons = "; ".join(f"{e.label}: {v.reason}" for e, v in verdicts)
+            raise SummonError(f"No available engine can serve {details.repo_id}", hint=reasons)
+        recommended = usable[0][0]
+        preferred = config.load().deploy.default_engine
+        default = next((e.name for e, _ in usable if e.name == preferred), recommended.name)
+        if len(usable) == 1 or opts.yes:
+            name = default
+        else:
+            for e, v in verdicts:
+                if not v.ok:
+                    console.print(f"[dim]{e.label}: not available - {v.reason}[/]")
+            choices = [
+                (
+                    f"{e.label:<10} {e.summary}" + ("  (recommended)" if e is recommended else ""),
+                    e.name,
+                )
+                for e, _ in usable
+            ]
+            name = prompter.select("Engine:", choices, default=default)
         engine, verdict = next((e, v) for e, v in usable if e.name == name)
     console.print(f"Engine: [bold]{engine.label}[/] ({engine.image})")
+    if not engine.api_key:
+        console.print(
+            f"[dim]{engine.label} has no API key; it is reachable only through your SSH tunnel.[/]"
+        )
     if verdict.warning:
         console.print(f"[yellow]Note:[/] {verdict.warning}")
     return engine
@@ -134,8 +197,14 @@ def choose_context(prompter: Prompter, details: ModelDetails, opts: DeployOption
             return int(raw)
 
 
-def make_plan(details: ModelDetails, engine: Engine, context: int, num_gpus: int) -> Plan:
-    weights = details.weights_bytes
+def make_plan(
+    details: ModelDetails,
+    engine: Engine,
+    context: int,
+    num_gpus: int,
+    variant: GgufVariant | None = None,
+) -> Plan:
+    weights = variant.size_bytes if variant else details.weights_bytes
     if not weights:
         raise SummonError(f"Could not determine the weight size of {details.repo_id}")
     est = sizing.estimate(weights, context=context, arch=details.arch, params=details.params)
@@ -146,6 +215,7 @@ def make_plan(details: ModelDetails, engine: Engine, context: int, num_gpus: int
         vram_per_gpu=sizing.per_gpu_vram_gib(est, num_gpus),
         disk_gib=float(math.ceil(sizing.disk_gib(weights, image_gib=engine.image_gib))),
         num_gpus=num_gpus,
+        variant=variant,
     )
 
 
@@ -231,13 +301,13 @@ def confirm_cost(
     console.print(
         Panel(
             Text.from_markup(
-                f"[bold]{plan.details.repo_id}[/] · {plan.engine.label} · "
+                f"[bold]{plan.model_label}[/] · {plan.engine.label} · "
                 f"{plan.context // 1024}k context\n"
                 f"[bold]{offer.gpu_label}[/] {offer.vram_gib:.0f} GB in {offer.country or '?'} · "
                 f"disk {plan.disk_gib:.0f} GB\n"
                 f"[bold]${offer.dph_total:.3f}/hr[/] · balance "
                 f"{f'${credit:.2f}' if credit is not None else '?'}{hours}\n"
-                "[dim]First start downloads the engine image (~10 GB) and the weights; "
+                "[dim]First start downloads the engine image and the weights; "
                 "you pay from the moment the GPU is rented.[/]"
             ),
             title="Confirm",
@@ -364,8 +434,9 @@ def deploy(
         db.Deployment(
             name=name,
             model_id=plan.details.repo_id,
+            model_file=plan.variant.files[0] if plan.variant else None,
             engine=plan.engine.name,
-            served_name=plan.details.repo_id,
+            served_name=plan.served_name,
             context=plan.context,
             num_gpus=plan.num_gpus,
             remote_port=plan.engine.port,
@@ -376,7 +447,8 @@ def deploy(
     secrets.put_deployment_key(name, api_key)
     spec = DeploySpec(
         repo_id=plan.details.repo_id,
-        served_name=plan.details.repo_id,
+        served_name=plan.served_name,
+        model_file=plan.variant.files[0] if plan.variant else None,
         context=plan.context,
         num_gpus=plan.num_gpus,
         api_key=api_key,
@@ -617,14 +689,19 @@ def run_deploy(
     if opts.model:
         with console.status(f"Inspecting {opts.model}..."):
             details = load_model(opts.model, inspect)
-        console.print(f"Model: [bold]{details.repo_id}[/]")
+        variant = select_variant(prompter, details, opts)
+        suffix = f" {variant.label}" if variant else ""
+        console.print(f"Model: [bold]{details.repo_id}[/]{suffix}")
     else:
-        details = model_picker.pick_model(console, prompter, inspect=inspect).details
+        selection = model_picker.pick_model(console, prompter, inspect=inspect)
+        details, variant = selection.details, selection.variant
+        if opts.variant and details.fmt == "gguf":
+            variant = details.variant(opts.variant)
 
     console.rule("Step 2/4  Engine")
-    engine = choose_engine(console, prompter, details, opts)
+    engine = choose_engine(console, prompter, details, opts, variant)
     context = choose_context(prompter, details, opts)
-    plan = make_plan(details, engine, context, opts.num_gpus)
+    plan = make_plan(details, engine, context, opts.num_gpus, variant)
     console.print(
         f"Needs >= [bold]{plan.vram_per_gpu:.1f} GB[/] VRAM per GPU and "
         f"{plan.disk_gib:.0f} GB disk at {context:,} tokens of context."

@@ -59,6 +59,8 @@ class VllmEngine:
     min_cuda = 13.0
     health_path = "/health"
     openai_base_path = "/v1"
+    summary = "the standard for safetensors/AWQ/GPTQ/FP8; fast, many users at once"
+    api_key = True
 
     def compatibility(self, details: ModelDetails) -> Compat:
         if details.fmt == "gguf":
@@ -77,6 +79,9 @@ class VllmEngine:
 
     def min_compute_cap_for(self, details: ModelDetails) -> int:
         return 1000 if details.quant == "FP4" else self.min_compute_cap
+
+    def served_name(self, repo_id: str, variant: str | None) -> str:
+        return repo_id
 
     def onstart(self, spec: DeploySpec) -> str:
         command = [

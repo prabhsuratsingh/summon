@@ -1,0 +1,118 @@
+"""SGLang: an alternative to vLLM for safetensors models, strong at multi-turn chat
+(RadixAttention reuses the shared conversation prefix between turns).
+
+Image facts (``lmsysorg/sglang:v0.5.23-runtime``, checked from its registry config):
+CUDA 13.0, Python venv in ``/opt/sglang/bin``, entrypoint is NVIDIA's wrapper + bash, so
+the server is started explicitly. 14.5 GB compressed - the biggest image summon uses.
+"""
+
+import re
+
+from summon.engines.base import (
+    COMMON_FAILURES,
+    Compat,
+    DeploySpec,
+    Failure,
+    Phase,
+    _f,
+    match_failure,
+    render_onstart,
+)
+from summon.hub.inspect import ModelDetails
+
+MEM_FRACTION_STATIC = 0.85  # weights + KV cache; the rest is activations/CUDA graphs
+
+_PHASES: tuple[tuple[re.Pattern[str], Phase], ...] = (
+    (re.compile(r"fired up and ready|Uvicorn running|Application startup complete"), Phase.LOADING),
+    (
+        re.compile(r"Load weight|Loading safetensors|Memory pool|KV Cache is allocated"),
+        Phase.LOADING,
+    ),
+    (re.compile(r"Capture cuda graph|Capturing batches"), Phase.LOADING),
+    (re.compile(r"Downloading|Fetching \d+ files|\.safetensors.*%"), Phase.DOWNLOADING),
+)
+
+_FAILURES: tuple[Failure, ...] = (
+    _f(
+        r"Not enough memory|increase --mem-fraction-static|max_total_num_tokens.*(?:too small|<)",
+        "The model and its context do not fit in this GPU's memory",
+        "Deploy again with a shorter --context or a bigger GPU.",
+    ),
+    _f(
+        r"not supported|Unsupported architectures|is not supported",
+        "SGLang does not support this model",
+        "Try vLLM instead (`--engine vllm`).",
+    ),
+    *COMMON_FAILURES,
+)
+
+
+class SglangEngine:
+    name = "sglang"
+    label = "SGLang"
+    image = "lmsysorg/sglang:v0.5.23-runtime"
+    image_gib = 35.0  # 14.5 GB compressed
+    port = 30000
+    min_compute_cap = 800  # FlashInfer kernels: Ampere or newer
+    min_cuda = 13.0
+    health_path = "/health"
+    openai_base_path = "/v1"
+    summary = "fast multi-turn chat (reuses the conversation prefix); safetensors/AWQ/GPTQ/FP8"
+    api_key = True
+
+    def compatibility(self, details: ModelDetails) -> Compat:
+        if details.fmt == "gguf":
+            return Compat(False, "GGUF files are served by llama.cpp or Ollama.")
+        if details.fmt != "safetensors":
+            return Compat(False, details.unsupported or "no safetensors weights")
+        if details.quant == "BNB":
+            return Compat(False, "bitsandbytes checkpoints are better served by vLLM.")
+        if details.quant == "FP4":
+            return Compat(True, warning="FP4 weights need a Blackwell GPU (RTX 50xx, B200).")
+        return Compat(True)
+
+    def min_compute_cap_for(self, details: ModelDetails) -> int:
+        return 1000 if details.quant == "FP4" else self.min_compute_cap
+
+    def served_name(self, repo_id: str, variant: str | None) -> str:
+        return repo_id
+
+    def onstart(self, spec: DeploySpec) -> str:
+        command = [
+            "python3",
+            "-m",
+            "sglang.launch_server",
+            "--model-path",
+            spec.repo_id,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "--served-model-name",
+            spec.served_name,
+            "--context-length",
+            str(spec.context),
+            "--mem-fraction-static",
+            f"{MEM_FRACTION_STATIC:.2f}",
+        ]
+        if spec.num_gpus > 1:
+            command += ["--tp", str(spec.num_gpus)]
+        command += ["--api-key", '"$SERVER_API_KEY"']
+        secrets = {"SERVER_API_KEY": spec.api_key}
+        if spec.hf_token:
+            secrets["HF_TOKEN"] = spec.hf_token
+        return render_onstart(
+            command,
+            secrets,
+            env={"HF_HUB_DISABLE_TELEMETRY": "1"},
+            orphan_minutes=spec.orphan_minutes,
+        )
+
+    def phase_from_log(self, line: str) -> Phase | None:
+        for pattern, phase in _PHASES:
+            if pattern.search(line):
+                return phase
+        return None
+
+    def failure_from_log(self, text: str) -> Failure | None:
+        return match_failure(text, _FAILURES)

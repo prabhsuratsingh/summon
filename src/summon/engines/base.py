@@ -119,6 +119,11 @@ COMMON_FAILURES: tuple[Failure, ...] = (
         host_problem=True,
     ),
     _f(
+        r"error while loading shared libraries",
+        "The engine could not start: a library it needs was not found",
+        "This is a bug in summon's engine setup; please report it with the log below.",
+    ),
+    _f(
         r"(?:vllm|python3?|sglang|ollama|llama-server): (?:command )?not found",
         "The engine is missing from the image",
         "This is a bug in summon's engine setup; please report it.",
@@ -136,8 +141,12 @@ class Engine(Protocol):
     min_cuda: float  # minimum host CUDA version (Vast cuda_max_good) for the image
     health_path: str
     openai_base_path: str
+    summary: str  # one line for the engine picker
+    api_key: bool  # does the engine enforce our API key (all are tunnel-only either way)
 
     def compatibility(self, details: ModelDetails) -> Compat: ...
+    def min_compute_cap_for(self, details: ModelDetails) -> int: ...
+    def served_name(self, repo_id: str, variant: str | None) -> str: ...
     def onstart(self, spec: DeploySpec) -> str: ...
     def phase_from_log(self, line: str) -> Phase | None: ...
     def failure_from_log(self, text: str) -> Failure | None: ...
@@ -179,29 +188,40 @@ def watchdog_script(orphan_minutes: int) -> str:
     )
 
 
+def shell_command(argv: Sequence[str]) -> str:
+    """Quote ``argv`` for bash; words starting with ``"$`` (env references) stay as they are."""
+    return " ".join(w if w.startswith('"$') else shlex.quote(w) for w in argv)
+
+
 def render_onstart(
-    command: Sequence[str],
+    command: Sequence[str] | str,
     secrets: dict[str, str],
     env: dict[str, str],
     orphan_minutes: int = 0,
 ) -> str:
-    """The onstart script for ``command`` (a literal argv; ``$VAR`` words stay unquoted).
+    """The onstart script for ``command``: an argv (see :func:`shell_command`) or a bash
+    snippet whose last command's exit status is the engine's.
 
     Secrets are written into run.sh (mode 700), not passed as Docker env: Vast does not
     reliably expose ``-e`` variables to onstart in SSH mode.
     """
-    words = [w if w.startswith('"$') else shlex.quote(w) for w in command]
+    body = command if isinstance(command, str) else shell_command(command)
     exports = [f"export {k}={shlex.quote(v)}" for k, v in {**env, **secrets}.items()]
     run_sh = "\n".join(
         [
             "#!/bin/bash",
             # Vast's SSH mode starts onstart with a minimal environment.
-            "export PATH=/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/bin:$PATH",
-            "export LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/cuda/lib64"
+            # (+ where SGLang's venv and llama.cpp's binaries live in their images)
+            "export PATH=/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/bin"
+            ":/opt/sglang/bin:/app:$PATH",
+            # /app: llama-server's RUNPATH is "/app/build/bin:" - its trailing empty entry
+            # means "current directory", which only works from the image's WORKDIR (/app).
+            # We cd elsewhere, so name its libraries' directory explicitly.
+            "export LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/app"
             ":${LD_LIBRARY_PATH:-}",
             *exports,
             f"cd {REMOTE_DIR}",
-            " ".join(words),
+            body,
             f"echo $? > {EXIT_FILE}",
         ]
     )

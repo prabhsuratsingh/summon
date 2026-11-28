@@ -92,7 +92,7 @@ def test_confirmation_defaults_to_nothing_rented() -> None:
     run(
         vast,
         DeployOptions(model="Qwen/Qwen2.5-0.5B-Instruct", context=4096),
-        answers=[0, False],  # pick the first GPU, then decline billing
+        answers=["vllm", 0, False],  # engine, first GPU, then decline billing
     )
     assert vast.created == [] and db.list_all() == []
 
@@ -133,7 +133,7 @@ def test_interrupt_asks_and_destroys() -> None:
     run(
         vast,
         DeployOptions(model="Qwen/Qwen2.5-0.5B-Instruct", context=4096),
-        answers=[0, True, True],  # GPU, start billing, destroy after Ctrl+C
+        answers=["vllm", 0, True, True],  # engine, GPU, start billing, destroy after Ctrl+C
         outcomes=[KeyboardInterrupt()],
     )
     assert vast.destroyed == [vast.created[0]["id"]]
@@ -147,10 +147,10 @@ def test_offer_above_budget_is_refused() -> None:
     assert vast.created == []
 
 
-def test_gguf_model_is_rejected_before_renting() -> None:
+def test_gguf_model_is_rejected_when_no_files() -> None:
     vast = FakeVast()
     out = console()
-    with pytest.raises(SummonError, match="No available engine"):
+    with pytest.raises(SummonError, match="No usable GGUF"):
         deploy_wizard.run_deploy(
             out,
             ScriptedPrompter([]),

@@ -43,6 +43,21 @@ def _looks_like_repo_id(text: str) -> bool:
     return text.count("/") == 1 and " " not in text and not text.startswith("/")
 
 
+def choose_variant(prompter: Prompter, details: ModelDetails) -> GgufVariant:
+    """Ask which GGUF quantization to use (Q4_K_M preselected when present)."""
+    ctx = default_context(details.max_context, cap=8192)
+    default = details.default_variant()
+    choices = [
+        (tables.variant_choice_label(v, details, ctx), v.label) for v in details.gguf_variants
+    ]
+    label = prompter.select(
+        "Which quantization? (smaller = less VRAM, lower quality; Q4_K_M is the usual pick)",
+        choices,
+        default=default.label if default else None,
+    )
+    return details.variant(label)
+
+
 def pick_model(
     console: Console,
     prompter: Prompter,
@@ -105,17 +120,7 @@ def _confirm_model(
         if not details.gguf_variants:
             console.print(f"[red]No usable GGUF files found in {repo_id}.[/]")
             return None
-        ctx = default_context(details.max_context, cap=8192)
-        default = details.default_variant()
-        choices = [
-            (tables.variant_choice_label(v, details, ctx), v.label) for v in details.gguf_variants
-        ]
-        label = prompter.select(
-            "Which quantization? (smaller = less VRAM, lower quality; Q4_K_M is the usual pick)",
-            choices,
-            default=default.label if default else None,
-        )
-        variant = details.variant(label)
+        variant = choose_variant(prompter, details)
 
     console.print(tables.details_view(details, variant))
     if prompter.confirm(f"Use {repo_id}{f' ({variant.label})' if variant else ''}?", default=True):

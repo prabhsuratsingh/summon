@@ -72,9 +72,9 @@ def is_instruct(repo_id: str, tags: Iterable[str]) -> bool:
 
 
 def suggested_engines(fmt: Format) -> list[str]:
-    """Engines that can load this format, best first. (Phase 7 refines this per model.)"""
+    """Engines that can load this format, best first (per-model checks: engines.registry)."""
     if fmt == "gguf":
-        return ["ollama", "llamacpp"]
+        return ["llamacpp", "ollama"]
     if fmt == "safetensors":
         return ["vllm", "sglang"]
     return []

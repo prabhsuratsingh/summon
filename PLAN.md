@@ -190,6 +190,17 @@ nohup vllm serve "$MODEL_ID" \
 
 Binding to `127.0.0.1` means the engine is reachable only through the SSH tunnel.
 
+**Engines as built (Phase 7)** - images pinned after reading their registry configs:
+
+| Engine | Image | Host CUDA | GPU | Port | Formats | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| vLLM | `vllm/vllm-openai:v0.34.0` (~10 GB) | ≥ 13.0 | Ampere+ | 8000 | safetensors, AWQ, GPTQ, FP8, BNB, FP4 (Blackwell) | recommended for safetensors |
+| SGLang | `lmsysorg/sglang:v0.5.23-runtime` (~14.5 GB) | ≥ 13.0 | Ampere+ | 30000 | safetensors, AWQ, GPTQ, FP8, FP4 | venv in `/opt/sglang/bin`; `--mem-fraction-static 0.85` |
+| llama.cpp | `ghcr.io/ggml-org/llama.cpp:server-cuda-b12826` (~2.6 GB) | ≥ 12.8 | Pascal+ | 8080 | GGUF (any quant, split files) | recommended for GGUF; downloads the exact file (`--hf-repo/--hf-file`), `--parallel 1` so the whole context is one conversation, `--jinja` chat template |
+| Ollama | `ollama/ollama:0.40.19` (~3.4 GB) | ≥ 12.0 | Pascal+ | 11434 | GGUF, public, single file | pulls `hf.co/<repo>:<quant>`; no HF token (gated repos impossible), no API key (tunnel-only like all engines); model loaded at start with keep-alive -1 |
+
+Every engine binds 127.0.0.1, reports its exit status through `/workspace/summon/exit_code`, and is chosen in the wizard with the recommendation first (`deploy.default_engine` preselects). GGUF quantization is picked in the model step (`--variant` for scripts; `--yes` takes Q4_K_M when present).
+
 ### 3.2 Deploy state machine
 
 ```
@@ -385,7 +396,26 @@ Each phase ends with something you can run.
 | **5. Chat REPL** | session, streaming, slash commands, SQLite history, toolbar, Unicode math rendering | Multi-turn chat with saved history, reload with `/load`; math replies render as Unicode, `/math raw` shows source |
 | **6. Cost & safety** | balance, burn rate, budget guards, idle auto-destroy, reconcile, Ctrl+C handling | No path leaves an instance running without the user being told |
 | **7. More engines** | SGLang, Ollama, llama.cpp adapters + auto-recommendation | Same model deploys on each compatible engine |
-| **8. Polish** | multi-GPU / TP, interruptible offers, export, `--json` output, README, `uv tool install` | A new user installs and chats in < 15 min of their time |
+| **8. Polish** | multi-GPU / TP, interruptible offers, export, `--json` output, README, `uv tool install`, download progress + stall detection (below) | A new user installs and chats in < 15 min of their time; a slow or stuck weight download is visible and never bills silently |
+
+**Phase 8 additions: weight download visibility.**
+
+The engines log nothing while they download weights. On a live deploy (DeepSeek-R1-Distill-Qwen-32B, about 65 GB), "Download the weights" ran for over 30 minutes. It averaged about 20 MB/s on a host that advertised at least 300 Mbps, with stretches at 0 MB/s and several partial files frozen for 20 minutes or more. Nothing in the UI showed whether it was slow or stuck.
+
+1. **Download progress.**
+   - **Where the numbers come from:** `STATUS_COMMAND` also reports the bytes in the engine's download folder:
+     - vLLM and SGLang: `~/.cache/huggingface` (count with `du -sb`; files written by hf-xet can be sparse, so compare with apparent size).
+     - llama.cpp: `/workspace/models` (`LLAMA_CACHE`).
+     - Ollama: `/workspace/ollama`.
+   - **How it is shown:** compared with the expected total, which is the weight bytes `hub.inspect` already knows for the chosen files or variant. The Download step reads, for example, `38 / 65 GB · 21 MB/s · ~20 min left`.
+   - **Speed:** a moving average over the last few status checks, so short bursts and pauses don't make the estimate jump.
+2. **Stall detection.**
+   - **Trigger:** if the downloaded bytes don't grow for `deploy.download_stall_minutes` (new setting, default 10).
+   - **Attended deploy:** summon asks whether to keep waiting or to destroy the instance and retry on another machine. Retrying excludes this machine_id, the same way the existing host-failure retry does.
+   - **`--yes`:** summon retries on its own, up to the existing retry limit.
+   - **Slow, not stalled:** if the average speed predicts more than `deploy.max_download_minutes` (default 45), summon warns once with the estimated cost of waiting.
+   - **Both cases** are recorded as a `DeployError` with `host_problem=True`.
+   - **Tests:** fake status outputs with growing, flat and slow byte counts (`deploy_fakes`).
 
 Suggested first test model: `Qwen/Qwen2.5-0.5B-Instruct` (≈1 GB, ungated, runs on any GPU) — fast cycles, cents per test.
 

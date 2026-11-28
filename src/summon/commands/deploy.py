@@ -23,7 +23,12 @@ def deploy(
     model: Annotated[
         str | None, typer.Option("--model", "-m", help="HF repo id; skips the search.")
     ] = None,
-    engine: Annotated[str | None, typer.Option("--engine", "-e", help="vllm")] = None,
+    engine: Annotated[
+        str | None, typer.Option("--engine", "-e", help="vllm | sglang | llamacpp | ollama")
+    ] = None,
+    variant: Annotated[
+        str | None, typer.Option("--variant", help="GGUF quantization, e.g. Q4_K_M.")
+    ] = None,
     context: Annotated[
         int | None, typer.Option("--context", help="Max tokens per conversation.")
     ] = None,
@@ -59,6 +64,7 @@ def deploy(
         countries=country or [],
         max_price=max_price,
         offer_id=offer,
+        variant=variant,
         yes=yes,
         keep=keep,
     )
