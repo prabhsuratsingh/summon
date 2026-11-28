@@ -30,8 +30,31 @@ WATCHDOG_FILE = f"{REMOTE_DIR}/watchdog.sh"
 WATCHDOG_STATUS = f"{REMOTE_DIR}/watchdog.status"
 WATCHDOG_LOG = f"{REMOTE_DIR}/watchdog.log"
 HEARTBEAT_COMMAND = f"touch {HEARTBEAT_FILE}"
+HF_HOME = "/workspace/huggingface"  # Hugging Face cache for vLLM and SGLang
+# Environment for engines that download through huggingface_hub (vLLM, SGLang).
+# HF_XET_HIGH_PERFORMANCE: measured live on one 4.85 Gbps host, 3.1 GB file, alternating
+# runs: 249/283 MB/s by default vs 329/351 MB/s with it (+25%), peak RAM 1.1-1.8 -> 2.2 GB.
+HF_ENV = {
+    "HF_HOME": HF_HOME,
+    "HF_HUB_DISABLE_TELEMETRY": "1",
+    "HF_XET_HIGH_PERFORMANCE": "1",
+}
 
 ONSTART_LIMIT = 4000  # Vast rejects longer onstart scripts
+
+# After a resume: start run.sh (and the watchdog) unless they already run - whether Vast
+# re-ran onstart is not something to rely on. Processes are found through /proc, since
+# minimal images lack pgrep. The patterns never match this command's own text: the "[r]"
+# regex does not match its literal self, and paths go through $D unexpanded.
+ENGINE_RESTART_COMMAND = (
+    f"D={REMOTE_DIR}; sleep 5; cd $D || exit 1; "
+    'running() { grep -lsa "summon/[$1]$2" /proc/[0-9]*/cmdline >/dev/null; }; '
+    'if ! running r un.sh; then rm -f "$D/exit_code"; '
+    'setsid nohup bash "$D/run.sh" > "$D/engine.log" 2>&1 < /dev/null & fi; '
+    'if [ -f "$D/watchdog.sh" ] && ! running w atchdog.sh; then '
+    'setsid nohup bash "$D/watchdog.sh" > /dev/null 2>&1 < /dev/null & fi; '
+    "echo restarted"
+)
 
 
 class Phase(StrEnum):
@@ -67,6 +90,7 @@ class DeploySpec:
     hf_token: str | None = None  # only for gated models: the host can read it
     model_file: str | None = None  # GGUF engines: the file (first shard) to load
     orphan_minutes: int = 0  # instance destroys itself after this long without contact
+    download_bytes: int | None = None  # expected weight bytes, for download progress
 
 
 @dataclass(frozen=True)
@@ -94,6 +118,18 @@ COMMON_FAILURES: tuple[Failure, ...] = (
         r"No space left on device",
         "The instance ran out of disk",
         "Deploy again; summon will allocate more disk.",
+        host_problem=True,
+    ),
+    _f(
+        # Seen live (vLLM on an RTX 5090 host): 5 retries over ~9 minutes, then
+        # "We couldn't connect to 'https://huggingface.co'" - while it answered from here.
+        r"couldn't connect to 'https://huggingface\.co'|Max retries exceeded with url"
+        r"|Failed to establish a new connection|Temporary failure in name resolution"
+        r"|Could not resolve host|lookup huggingface\.co.*no such host"
+        r"|dial tcp .*(?:i/o timeout|connection refused)",
+        "The instance could not reach Hugging Face to download the model",
+        "Most likely that machine's network; another machine usually works. "
+        "If it keeps happening, check https://status.huggingface.co",
         host_problem=True,
     ),
     _f(
@@ -143,6 +179,7 @@ class Engine(Protocol):
     openai_base_path: str
     summary: str  # one line for the engine picker
     api_key: bool  # does the engine enforce our API key (all are tunnel-only either way)
+    download_dir: str  # where the engine stores downloaded weights on the instance
 
     def compatibility(self, details: ModelDetails) -> Compat: ...
     def min_compute_cap_for(self, details: ModelDetails) -> int: ...

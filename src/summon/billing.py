@@ -6,6 +6,7 @@ every instance on the account, not just summon's: that is what drains the balanc
 """
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from rich.console import Console
 
@@ -50,6 +51,28 @@ class Account:
 
 def account(client: VastClient) -> Account:
     return Account(client.current_user().available_credit, client.list_instances())
+
+
+def _hours_since(iso: str | None, now: datetime | None = None) -> float:
+    if not iso:
+        return 0.0
+    end = now or datetime.now(tz=UTC)
+    return max(0.0, (end - datetime.fromisoformat(iso)).total_seconds() / 3600)
+
+
+def current_stretch_cost(dep: db.Deployment, inst: Instance | None) -> float:
+    """Cost of the stretch in progress: paused (disk only), running since a resume, or -
+    for a deployment never paused - Vast's own uptime estimate for the instance."""
+    if dep.status == db.PAUSED:
+        return (dep.storage_dph or 0.0) * _hours_since(dep.paused_at)
+    if dep.running_since:
+        return (dep.dph or 0.0) * _hours_since(dep.running_since)
+    return inst.cost_so_far if inst is not None else 0.0
+
+
+def cost_so_far(dep: db.Deployment, inst: Instance | None) -> float:
+    """Total estimate for a live deployment: finished stretches plus the current one."""
+    return (dep.cost_usd or 0.0) + current_stretch_cost(dep, inst)
 
 
 @dataclass(frozen=True)

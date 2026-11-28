@@ -379,3 +379,47 @@ def test_query_excludes_failed_machines() -> None:
     body = OfferQuery(exclude_machine_ids=[7, 3, 7]).to_body()
     assert body["machine_id"] == {"notin": [3, 7]}
     assert "machine_id" not in OfferQuery().to_body()
+
+
+def test_outbid_bid_instance_is_a_failure() -> None:
+    # The fields Vast returned live for an interruptible RTX 4060 the dashboard showed as outbid.
+    outbid = Instance.model_validate(
+        {"id": 63010182, "actual_status": None, "cur_state": "stopped", "next_state": "stopped",
+         "intended_status": "stopped", "status_msg": None, "is_bid": True}
+    )  # fmt: skip
+    assert outbid.outbid and outbid.status == "outbid"
+    assert outbid.failure is not None and outbid.failure.startswith("outbid")
+    scheduled = Instance.model_validate(
+        {"id": 1, "actual_status": None, "cur_state": "running", "intended_status": "running",
+         "is_bid": True}
+    )  # fmt: skip
+    assert not scheduled.outbid and scheduled.failure is None
+    on_demand_stopped = Instance.model_validate(
+        {"id": 1, "actual_status": "exited", "intended_status": "stopped", "is_bid": False}
+    )
+    assert not on_demand_stopped.outbid and on_demand_stopped.failure is None
+
+
+@respx.mock
+def test_wait_until_rides_out_rate_limits() -> None:
+    responses = iter(
+        [
+            httpx.Response(429, json={"msg": "slow down"}),
+            httpx.Response(429, json={"msg": "slow down"}),
+            httpx.Response(200, json={"instances": instance_json(actual_status="running")}),
+        ]
+    )
+    respx.get(f"{BASE_URL}/instances/777/").mock(side_effect=lambda req: next(responses))
+    with VastClient("K") as c:
+        inst = c.wait_until(777, lambda i: i.is_running, timeout_s=600, sleep=lambda s: None)
+    assert inst.is_running
+
+
+@respx.mock
+def test_wait_until_gives_up_on_a_persistent_outage() -> None:
+    route = respx.get(f"{BASE_URL}/instances/777/").mock(
+        return_value=httpx.Response(429, json={"msg": "slow down"})
+    )
+    with VastClient("K") as c, pytest.raises(ServiceError, match="rate limit"):
+        c.wait_until(777, lambda i: i.is_running, timeout_s=600, sleep=lambda s: None)
+    assert route.call_count == 6

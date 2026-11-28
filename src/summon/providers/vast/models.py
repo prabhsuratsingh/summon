@@ -49,6 +49,10 @@ class VastSshKey(BaseModel):
         return self.public_key or self.key or ""
 
 
+BID_MARGIN = 1.1  # bid 10% above the minimum
+HOURS_PER_MONTH = 730  # Vast prices disk per GB-month
+
+
 class Offer(BaseModel):
     """A rentable machine from ``POST /bundles/``. ``gpu_ram`` is per GPU, in MB."""
 
@@ -101,6 +105,30 @@ class Offer(BaseModel):
     def gpu_label(self) -> str:
         return f"{self.num_gpus}x {self.gpu_name}" if self.num_gpus > 1 else self.gpu_name
 
+    def download_cost(self, nbytes: int | None) -> float:
+        """What this host charges to download ``nbytes`` (Vast hosts set a $/GB rate)."""
+        if not nbytes or not self.inet_down_cost:
+            return 0.0
+        return self.inet_down_cost * nbytes / 1e9
+
+    def storage_dph(self, disk_gib: float) -> float | None:
+        """$/hr for ``disk_gib`` of this machine's disk: what the instance costs while stopped."""
+        if self.storage_cost is None:
+            return None
+        return self.storage_cost * disk_gib / HOURS_PER_MONTH
+
+    def bid_price(self, margin: float = BID_MARGIN) -> float:
+        """What to bid for an interruptible rental ($/hr for the machine, storage extra).
+
+        A little above the minimum, so the next bidder at the minimum does not push us out.
+        """
+        return round((self.min_bid or self.dph_total) * margin, 4)
+
+    def bid_dph_total(self, margin: float = BID_MARGIN) -> float:
+        """$/hr including storage when renting at :meth:`bid_price` (from a ``type=bid``
+        search, where ``dph_total`` is the minimum bid plus storage)."""
+        return self.dph_total + self.bid_price(margin) - (self.min_bid or self.dph_total)
+
 
 class Instance(BaseModel):
     """A rented machine, from ``GET /api/v1/instances/`` or ``GET /api/v0/instances/{id}/``."""
@@ -127,6 +155,7 @@ class Instance(BaseModel):
     disk_space: float | None = None
     geolocation: str | None = None
     machine_id: int | None = None
+    is_bid: bool | None = None  # interruptible rental
 
     @property
     def is_running(self) -> bool:
@@ -148,7 +177,18 @@ class Instance(BaseModel):
         return (self.dph_total or 0.0) * self.uptime_hours
 
     @property
+    def outbid(self) -> bool:
+        """An interruptible instance someone outbid. Seen live: ``is_bid`` with
+        ``cur_state``/``intended_status`` "stopped", ``actual_status`` empty, no message -
+        the dashboard shows "outbid". summon never stops instances itself."""
+        if not self.is_bid or self.is_running:
+            return False
+        return "stopped" in (self.cur_state, self.intended_status)
+
+    @property
     def status(self) -> str:
+        if self.outbid:
+            return "outbid"
         if self.actual_status:
             return self.actual_status
         return self.status_msg.split("\n")[0][:40] if self.status_msg else "creating"
@@ -162,6 +202,8 @@ class Instance(BaseModel):
         """
         if self.is_running:
             return None
+        if self.outbid:
+            return "outbid: someone bid more for this GPU, so Vast stopped the instance"
         msg = (self.status_msg or "").strip()
         if _FAILURE.search(msg):
             return msg.splitlines()[0][:200]

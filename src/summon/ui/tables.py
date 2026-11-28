@@ -1,12 +1,15 @@
 """Rich renderers for models (and later offers and deployments)."""
 
+from datetime import datetime
+
 from rich.console import Group, RenderableType
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from summon import sizing
-from summon.core.db import Deployment
+from summon.billing import cost_so_far
+from summon.core.db import PAUSED, Deployment
 from summon.hub import client
 from summon.hub.inspect import Access, GgufVariant, ModelDetails
 from summon.hub.search import APPROX_CONTEXT, ModelSummary
@@ -203,14 +206,25 @@ def gguf_table(d: ModelDetails, context: int = 8192) -> Table:
 # --------------------------------------------------------------------------- vast
 
 
-def offers_table(offers: list[Offer], *, interruptible: bool = False, title: str = "") -> Table:
+def offers_table(
+    offers: list[Offer],
+    *,
+    interruptible: bool = False,
+    title: str = "",
+    download_bytes: int | None = None,
+) -> Table:
     table = Table(
         title=title or "Vast.ai offers",
         header_style="bold",
         caption=(
             "$/hr includes the disk you asked for. Down = download speed (model + image pull). "
             + (
-                "Interruptible: you bid the minimum price and can be outbid."
+                "Weights DL = what the host charges to download the weights (once). "
+                if download_bytes
+                else ""
+            )
+            + (
+                "Interruptible: summon bids just above the minimum; you can be outbid."
                 if interruptible
                 else ""
             )
@@ -224,12 +238,14 @@ def offers_table(offers: list[Offer], *, interruptible: bool = False, title: str
     table.add_column("$/hr", justify="right", style="bold")
     table.add_column("Reliab.", justify="right")
     table.add_column("Down", justify="right")
+    if download_bytes:
+        table.add_column("Weights DL", justify="right")
     table.add_column("CUDA", justify="right")
     table.add_column("Where")
     for i, o in enumerate(offers, 1):
-        price = o.min_bid if interruptible and o.min_bid else o.dph_total
+        price = o.bid_dph_total() if interruptible else o.dph_total
         rel = o.reliability_score
-        table.add_row(
+        cells = [
             str(i),
             str(o.id),
             o.gpu_label,
@@ -237,14 +253,17 @@ def offers_table(offers: list[Offer], *, interruptible: bool = False, title: str
             f"${price:.3f}",
             f"{rel:.1%}" if rel is not None else "-",
             f"{o.inet_down:.0f} Mbps" if o.inet_down else "-",
-            f"{o.cuda_max_good:g}" if o.cuda_max_good else "-",
-            o.country or "-",
-        )
+        ]
+        if download_bytes:
+            dl = o.download_cost(download_bytes)
+            cells.append(f"[yellow]${dl:.2f}[/]" if dl >= 0.10 else f"${dl:.2f}")
+        cells += [f"{o.cuda_max_good:g}" if o.cuda_max_good else "-", o.country or "-"]
+        table.add_row(*cells)
     return table
 
 
 def offer_choice_label(o: Offer, interruptible: bool = False) -> str:
-    price = o.min_bid if interruptible and o.min_bid else o.dph_total
+    price = o.bid_dph_total() if interruptible else o.dph_total
     rel = o.reliability_score
     return (
         f"{o.gpu_label:<20} {o.vram_gib:>4.0f} GB  ${price:>6.3f}/hr  "
@@ -298,19 +317,90 @@ def deployments_table(rows: list[tuple[Deployment, Instance | None]]) -> Table:
     for dep, inst in rows:
         status = dep.status.replace("_", " ")
         if inst is not None and dep.is_active and not inst.is_running:
-            status += f" ({inst.status})"
-        color = "green" if dep.status == "ready" else "yellow" if dep.is_active else "dim"
+            status += f" ({inst.status}{', outbid?' if dep.interruptible else ''})"
+        color = _status_color(dep)
         live = inst is not None and dep.is_active
+        paused = dep.status == PAUSED
+        price = dep.storage_dph if paused else dep.dph
         table.add_row(
             dep.name,
             dep.model_id,
             ENGINE_NAMES.get(dep.engine, dep.engine),
-            dep.gpu_name or "-",
+            (dep.gpu_name or "-") + (" [dim](bid)[/]" if dep.interruptible else ""),
             f"[{color}]{status}[/]",
-            f"${dep.dph:.3f}" if dep.dph else "-",
-            f"{inst.uptime_hours:.1f} h" if live and inst else "-",
-            f"${inst.cost_so_far:.2f}"
-            if live and inst
+            (f"${price:.3f}" + (" disk" if paused else "")) if price else "-",
+            f"{inst.uptime_hours:.1f} h" if live and inst and not paused else "-",
+            f"${cost_so_far(dep, inst):.2f}"
+            if live
             else (f"${dep.cost_usd:.2f}" if dep.cost_usd is not None else "-"),
         )
     return table
+
+
+def _status_color(dep: Deployment) -> str:
+    if dep.status == "ready":
+        return "green"
+    if dep.status == PAUSED:
+        return "cyan"
+    return "yellow" if dep.is_active else "dim"
+
+
+def _local_time(iso: str | None) -> str:
+    if not iso:
+        return "-"
+    return datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def deployment_view(dep: Deployment, inst: Instance | None) -> Table:
+    """One deployment in detail (``summon status``)."""
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="bold")
+    grid.add_column(overflow="fold")
+    color = _status_color(dep)
+    model = dep.model_id + (f" ({dep.model_file})" if dep.model_file else "")
+    pricing = ", interruptible" if dep.interruptible else ""
+    live = inst is not None and dep.is_active
+    rows = [
+        ("Name", dep.name),
+        ("Status", f"[{color}]{dep.status.replace('_', ' ')}[/]"),
+        ("Model", model),
+        ("Engine", f"{ENGINE_NAMES.get(dep.engine, dep.engine)}, {dep.context:,} tokens context"),
+        (
+            "GPU",
+            (dep.gpu_name or "-") + (f" (${dep.dph:.3f}/hr{pricing})" if dep.dph else pricing),
+        ),
+        (
+            "Instance",
+            "-"
+            if dep.instance_id is None
+            else str(dep.instance_id) + (f", Vast says {inst.status}" if live and inst else ""),
+        ),
+        ("Created", _local_time(dep.created_at)),
+        ("Ready", _local_time(dep.ready_at)),
+    ]
+    if dep.status == PAUSED:
+        disk = f"~${dep.storage_dph:.3f}/hr" if dep.storage_dph is not None else "disk only"
+        rows.append(("Paused", f"since {_local_time(dep.paused_at)}, {disk} while paused"))
+    if live and inst:
+        rows.append(("Cost so far", f"${cost_so_far(dep, inst):.2f}"))
+    elif dep.cost_usd is not None:
+        rows.append(("Cost", f"≈ ${dep.cost_usd:.2f}"))
+    if dep.destroyed_at:
+        rows.append(("Ended", _local_time(dep.destroyed_at)))
+    if dep.error:
+        rows.append(("Error", f"[red]{dep.error}[/]"))
+    if live and inst and not inst.is_running and dep.interruptible:
+        rows.append(("Note", "[yellow]Stopped: probably outbid. The disk still bills.[/]"))
+    if dep.status == "ready":
+        rows.append(
+            (
+                "Next",
+                f"summon chat {dep.name}   ·   summon pause {dep.name}"
+                f"   ·   summon destroy {dep.name}",
+            )
+        )
+    elif dep.status == PAUSED:
+        rows.append(("Next", f"summon resume {dep.name}   ·   summon destroy {dep.name}"))
+    for key, value in rows:
+        grid.add_row(key, value)
+    return grid

@@ -32,7 +32,7 @@ Running `summon` with no arguments opens an interactive main menu. Every menu it
 | `summon deploy` | Full wizard: model search → engine → GPU → confirm cost → deploy → chat |
 | `summon chat [NAME]` | Open the REPL against a running deployment (reopens the tunnel if needed) |
 | `summon ls` | List deployments: model, engine, GPU, status, uptime, $/hr, cost so far |
-| `summon status NAME` | Detailed status + last log lines |
+| `summon status NAME` | Detailed status, download progress, last log lines |
 | `summon logs NAME [-f]` | Stream engine logs from the instance |
 | `summon destroy NAME` | Destroy instance (confirm), stop billing |
 | `summon credits` | Vast balance, current burn rate, estimated hours left |
@@ -353,6 +353,7 @@ ight`, `\implies`, function names...). Any command left unconverted means the se
 ### 4.8 Reconcile & safety
 
 - On every start: list Vast instances with label prefix `summon:`; mark DB entries destroyed if gone; adopt unknown labelled instances; print a banner if anything is running and billing.
+- Records with no instance: re-attach a live instance carrying their label, else mark them failed after an hour (a deploy that died between attempts).
 - On exit with running instances: reminder with cost/hour.
 - Never print secrets; redact tokens from logs and error messages.
 
@@ -396,26 +397,80 @@ Each phase ends with something you can run.
 | **5. Chat REPL** | session, streaming, slash commands, SQLite history, toolbar, Unicode math rendering | Multi-turn chat with saved history, reload with `/load`; math replies render as Unicode, `/math raw` shows source |
 | **6. Cost & safety** | balance, burn rate, budget guards, idle auto-destroy, reconcile, Ctrl+C handling | No path leaves an instance running without the user being told |
 | **7. More engines** | SGLang, Ollama, llama.cpp adapters + auto-recommendation | Same model deploys on each compatible engine |
-| **8. Polish** | multi-GPU / TP, interruptible offers, export, `--json` output, README, `uv tool install`, download progress + stall detection (below) | A new user installs and chats in < 15 min of their time; a slow or stuck weight download is visible and never bills silently |
+| **8. Polish** | main menu, `status`, `logs -f`, multi-GPU / TP, interruptible offers, `--json` output, README, `uv tool install`, download progress + stall detection (below) | A new user installs and chats in < 15 min of their time; a slow or stuck weight download is visible and never bills silently |
 
 **Phase 8 additions: weight download visibility.**
 
 The engines log nothing while they download weights. On a live deploy (DeepSeek-R1-Distill-Qwen-32B, about 65 GB), "Download the weights" ran for over 30 minutes. It averaged about 20 MB/s on a host that advertised at least 300 Mbps, with stretches at 0 MB/s and several partial files frozen for 20 minutes or more. Nothing in the UI showed whether it was slow or stuck.
 
 1. **Download progress.**
-   - **Where the numbers come from:** `STATUS_COMMAND` also reports the bytes in the engine's download folder:
-     - vLLM and SGLang: `~/.cache/huggingface` (count with `du -sb`; files written by hf-xet can be sparse, so compare with apparent size).
+   - **Where the numbers come from:** the status command (`status_command(engine.download_dir)`) also prints the bytes on disk in the engine's download folder: `du -s -B1`, block usage rather than apparent size, because Ollama preallocates its partial files.
+     - vLLM and SGLang: `/workspace/huggingface`. `HF_HOME` is now set explicitly, so the path is known.
      - llama.cpp: `/workspace/models` (`LLAMA_CACHE`).
      - Ollama: `/workspace/ollama`.
-   - **How it is shown:** compared with the expected total, which is the weight bytes `hub.inspect` already knows for the chosen files or variant. The Download step reads, for example, `38 / 65 GB · 21 MB/s · ~20 min left`.
-   - **Speed:** a moving average over the last few status checks, so short bursts and pauses don't make the estimate jump.
+   - **How it is shown:** `deploy/download.py` (`DownloadTracker`) compares the bytes with `DeploySpec.download_bytes`, the weight bytes `hub.inspect` knows for the chosen files or variant. The Download step reads, for example, `38.0 / 65.0 GB · 21 MB/s · ~20 min left`, using decimal GB like Hugging Face.
+   - **Speed:** averaged over the last 60 seconds, so short bursts and pauses don't make the estimate jump.
+   - **Engine timeout:** `Timeouts.engine_s` now counts from the last download progress. A slow but steady 65 GB download no longer fails at a fixed 45 minutes.
 2. **Stall detection.**
-   - **Trigger:** if the downloaded bytes don't grow for `deploy.download_stall_minutes` (new setting, default 10).
-   - **Attended deploy:** summon asks whether to keep waiting or to destroy the instance and retry on another machine. Retrying excludes this machine_id, the same way the existing host-failure retry does.
-   - **`--yes`:** summon retries on its own, up to the existing retry limit.
-   - **Slow, not stalled:** if the average speed predicts more than `deploy.max_download_minutes` (default 45), summon warns once with the estimated cost of waiting.
-   - **Both cases** are recorded as a `DeployError` with `host_problem=True`.
-   - **Tests:** fake status outputs with growing, flat and slow byte counts (`deploy_fakes`).
+   - **Trigger:** the bytes grow by less than 1 MB for `deploy.download_stall_minutes` (default 10; 0 turns it off).
+   - **Only when it can be judged:** stalls are only declared when the expected total is known and not yet reached (98% counts as reached). A finished download whose engine is busy loading is never called stalled.
+   - **What happens:** a `DeployError` with `host_problem=True` and `resumable=True`. Attended deploys choose between "Destroy it and try another machine" (excluding this machine_id), "Keep waiting on this machine" (`Orchestrator.resume`, same instance, the stall clock restarts), "Destroy and stop" and "Keep it running".
+   - **`--yes`:** summon retries on another machine, up to the existing retry limit.
+   - **Slow, not stalled:** when the time left exceeds `deploy.max_download_minutes` (default 45), summon warns once with the estimated cost of waiting. This needs at least 60 seconds of measurements.
+   - **Tests:** `tests/test_download.py` covers growing, flat, tiny-growth and slow byte counts, resume, and the wizard paths.
+3. **Stale records.** A deploy that ended with no instance stayed "creating" forever. That happens with a failed attempt, then the reset for a retry, then Ctrl+C or a closed terminal at the GPU picker. Two fixes:
+   - **When a deploy ends:** `deploy()` now marks the record failed if it has no instance.
+   - **Records left over from before:** `reconcile` (every `ls`) re-attaches an instance that matches the record's label. Otherwise, after an hour, it marks the record failed.
+
+**Phase 8 decisions (the rest).**
+
+- **Main menu:** plain `summon` opens `ui/menu.py`. The items depend on state: "Set up credentials" when there is no Vast key, and "Chat"/"Manage deployments" only when something is running. Every item calls the same function as its subcommand, and errors return to the menu. Without a terminal (pipes, CI), plain `summon` prints the version and points to `--help` instead.
+- **New commands:** `summon status NAME` (record, Vast state, bytes downloaded, last log lines) and `summon logs -f` (`tail -F` over SSH, with a heartbeat so the watchdog stays quiet).
+- **Multi-GPU:** vLLM and SGLang use tensor parallelism, which divides each layer's attention heads, so `num_attention_heads % N == 0`. The KV heads must divide too, unless there are fewer than N, in which case N must be a multiple of them. `ArchConfig.num_heads` now records the attention heads. llama.cpp and Ollama split by layer and accept any count. When no single GPU fits, the wizard offers only the counts that work (2/4/8). With `--yes` it refuses and suggests `--gpus N`: renting several GPUs is the user's decision. `--gpus` with a count that doesn't divide is refused before any search.
+- **Interruptible (`--interruptible`):** a `type=bid` search returns `dph_total` as the minimum bid plus storage (checked live: $0.0617 against $0.075 on demand for the same GTX 1080 Ti). summon bids `min_bid × 1.1` (`Offer.bid_price`) and records $/hr with that margin. Deployments store `interruptible` (DB migration 4). `ls` and `status` flag a stopped bid instance as probably outbid. The confirm step warns that the disk keeps billing while it is stopped.
+- **`--json`:** on `ls`, `status`, `credits`, `gpus search`, `models search` and `history list`. It prints plain JSON on stdout (`ui.cli_support.emit_json`) and never includes API keys.
+- **Install:** `uv tool install git+file:///…` was checked in throwaway `UV_TOOL_DIR` and `UV_TOOL_BIN_DIR` folders. It installs in about 10 seconds, and `summon --version` and `--help` work from the installed copy.
+- **Conversation export** already existed (`history export`, `/export`). Phase 8 adds nothing there.
+
+**Phase 8 live test (2026-11-28): what real machines changed.** Three deploys with `--yes` all reached a model reply. Total cost about $0.08.
+
+| Deploy | Result |
+| --- | --- |
+| vLLM, interruptible, Qwen2.5-1.5B | Ready on the 3rd machine. One offer was taken before renting; one instance was outbid and detected. The new `/workspace/huggingface` path works. |
+| Ollama, Qwen2.5-0.5B GGUF Q4_K_M | 491 MB measured, matching the file. Counting blocks on disk handles Ollama's preallocated files. |
+| vLLM on 2× RTX 3060 Ti, Qwen2.5-0.5B | Tensor parallelism works (36 tok/s). That host took 19 minutes to start the image. |
+
+Fixes from the run:
+
+- **Outbid instances look like nothing at all.** Vast shows `is_bid` with `cur_state`/`intended_status` "stopped", an empty `actual_status` and no message; the dashboard says "outbid". summon waited for the 25-minute image timeout. Now `Instance.outbid` drives `Instance.failure`, so the deploy fails over at once (seen live: "Instance 63012446 failed on the host: outbid"). `ls` and `vast instances` show "outbid".
+- **Silent hosts:** a machine with no container status and no message for 10 minutes (`Timeouts.no_start_s`) is dropped as a host problem. A host that is still pulling the image reports messages and keeps the full 25 minutes.
+- **Transient API errors:** a 429 or network error while polling an instance no longer fails the deploy. `wait_until` skips the poll, and gives up after 6 errors in a row.
+- **Hugging Face cache layout and double counting:** huggingface_hub 2.x downloads to `hub/models--…/blobs/<sha>.incomplete`, then moves the finished file into a shared `hub/blobs/<xx>/<sha>`. For a moment the file is on disk twice: 4.3 GB measured for a 3.1 GB model. `DownloadTracker` therefore judges growth between consecutive measurements and bases "done", the ETA and the display on the current count, not the peak. A dip after the double count no longer hides the next file's progress or causes a false stall.
+- **Bids at the minimum plus 10% were outbid twice within minutes.** The margin stays at 10% for now, but interruptible rentals are clearly best effort. `--yes` retries up to 3 machines.
+
+**Faster restarts and downloads (after Phase 8, user request: setup and downloads too slow).**
+
+Measured: the engine image start was 21 s on a host that had the image cached and 10–19 min elsewhere (vLLM, 10 GB). Weight downloads ran at 17–25 MB/s on deploy hosts, against 250–350 MB/s on a good host.
+
+- **Pause/resume** (`ui/pause.py`; `summon pause|resume`; a "Pause it" choice when chat ends; `deploy.idle_action = pause`):
+  - **Pause:** `PUT state=stopped` keeps the instance's disk, so the image and the weights stay. Status becomes `paused` (still active: it bills disk), with `storage_dph = offer.storage_cost × disk / 730` (DB migration 5).
+  - **Costs:** they add up across stretches. `cost_usd` holds the finished stretches; the current one runs from `running_since` (after a resume) or `paused_at`. See `billing.cost_so_far`.
+  - **Resume:** `state=running`, wait for the instance to leave "exited", `wait_instance`, `connect`, `ENGINE_RESTART_COMMAND`, then `wait_engine`.
+  - **Engine restart:** it starts run.sh and the watchdog over SSH unless they already run, whether or not Vast re-ran onstart. Processes are found through `/proc`, because minimal images lack pgrep. The patterns are written so they can't match the command's own text.
+  - **GPU taken while paused:** the instance doesn't start within 5 minutes. summon stops it again so it can't start billing unattended, then offers a fresh deploy of the same model or keeping it paused.
+  - **Interruptible instances can't be paused.**
+  - **Live (llama.cpp, GTX 1070):** pause took 32 s. Resume took 54 s to a reply: image 28 s, weights 3 s from disk (no download), watchdog back. The fresh deploy took about 3 min on the same host. Disk while paused: $0.005/hr.
+  - **Live bug, fixed:** right after the start request Vast still reports `actual_status="exited"` with `intended_status="running"` ("success, running …"). The startup failure check read that as a dead host.
+- **Faster Hugging Face downloads:** live A/B on one 4.85 Gbps host, a 3.1 GB file, alternating runs.
+
+  | Setting | Speed | Peak RAM |
+  | --- | --- | --- |
+  | default | 249 / 283 MB/s | 1.1–1.8 GB |
+  | `HF_XET_HIGH_PERFORMANCE=1` | 329 / 351 MB/s (+25%) | 2.2 GB |
+
+  It is now on for vLLM and SGLang (`HF_ENV`). The bigger factor is the host's real network: the same downloader got 10× less on the slow deploy hosts.
+- **Download fees:** Vast hosts charge per GB downloaded (`inet_down_cost`: median $0.005/GB, up to $0.04/GB across 40 offers). summon's cost estimates did not include this. The GPU list now has a "Weights DL" column with the fee for this model on each host, and the confirm step shows it when it is $0.01 or more.
+  - **Unexplained gap:** the account balance fell about $0.85 more than summon's recorded costs on 2026-11-28. Download fees and time before the container starts (not counted in Vast's uptime-based estimate) are the likely causes. Vast's v1 invoices endpoint rejected every date format tried, so this is not confirmed.
 
 Suggested first test model: `Qwen/Qwen2.5-0.5B-Instruct` (≈1 GB, ungated, runs on any GPU) — fast cycles, cents per test.
 

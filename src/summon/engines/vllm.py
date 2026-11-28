@@ -9,6 +9,8 @@ import re
 
 from summon.engines.base import (
     COMMON_FAILURES,
+    HF_ENV,
+    HF_HOME,
     Compat,
     DeploySpec,
     Failure,
@@ -41,7 +43,7 @@ _FAILURES: tuple[Failure, ...] = (
     _f(
         r"not supported|Model architectures \[.*\] (?:are|is) not supported",
         "vLLM does not support this model",
-        "Pick another model, or try SGLang when it arrives (Phase 7).",
+        "Pick another model, or try SGLang.",
     ),
     *COMMON_FAILURES,
 )
@@ -61,12 +63,13 @@ class VllmEngine:
     openai_base_path = "/v1"
     summary = "the standard for safetensors/AWQ/GPTQ/FP8; fast, many users at once"
     api_key = True
+    download_dir = HF_HOME
 
     def compatibility(self, details: ModelDetails) -> Compat:
         if details.fmt == "gguf":
             return Compat(
                 False,
-                "GGUF files are served by Ollama or llama.cpp (Phase 7). "
+                "GGUF files are served by Ollama or llama.cpp. "
                 "Pick the safetensors or AWQ version of this model for vLLM.",
             )
         if details.fmt != "safetensors":
@@ -108,7 +111,7 @@ class VllmEngine:
         return render_onstart(
             command,
             secrets,
-            env={"HF_HUB_DISABLE_TELEMETRY": "1"},
+            env=HF_ENV,
             orphan_minutes=spec.orphan_minutes,
         )
 

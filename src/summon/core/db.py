@@ -14,7 +14,9 @@ from typing import Any
 
 from summon.core import paths
 
-ACTIVE = ("creating", "pulling_image", "connecting", "downloading", "loading", "ready")
+# "paused": stopped on Vast with its disk kept (image + weights), billing storage only
+PAUSED = "paused"
+ACTIVE = ("creating", "pulling_image", "connecting", "downloading", "loading", "ready", PAUSED)
 FAILED = "failed"
 DESTROYED = "destroyed"
 
@@ -69,6 +71,14 @@ _MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE deployments ADD COLUMN cost_usd REAL;
     """,
+    """
+    ALTER TABLE deployments ADD COLUMN interruptible INTEGER NOT NULL DEFAULT 0;
+    """,
+    """
+    ALTER TABLE deployments ADD COLUMN storage_dph REAL;
+    ALTER TABLE deployments ADD COLUMN running_since TEXT;
+    ALTER TABLE deployments ADD COLUMN paused_at TEXT;
+    """,
 )
 
 
@@ -99,6 +109,12 @@ class Deployment:
     destroyed_at: str | None = None
     last_activity_at: str | None = None
     cost_usd: float | None = None  # final estimate, recorded when destroyed
+    interruptible: bool = False  # rented at a bid price; can be outbid and stopped
+    storage_dph: float | None = None  # $/hr for the disk alone (what a paused instance costs)
+    # Pause/resume bookkeeping. ``cost_usd`` holds the cost of finished stretches; the
+    # current stretch runs from ``running_since`` (set on resume) or ``paused_at``.
+    running_since: str | None = None
+    paused_at: str | None = None
     id: int | None = None
 
     @property
@@ -142,7 +158,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 def _row(row: sqlite3.Row) -> Deployment:
-    return Deployment(**{k: row[k] for k in row.keys()})  # noqa: SIM118 - Row has no __iter__ keys
+    values = {k: row[k] for k in row.keys()}  # noqa: SIM118 - Row has no __iter__ keys
+    values["interruptible"] = bool(values.get("interruptible"))
+    return Deployment(**values)
 
 
 def insert(dep: Deployment) -> Deployment:

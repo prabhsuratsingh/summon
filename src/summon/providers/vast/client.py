@@ -279,8 +279,18 @@ class VastClient:
         instance disappears.
         """
         deadline = time.monotonic() + timeout_s
+        misses = 0
         while True:
-            inst = self.get_instance(instance_id)
+            try:
+                inst = self.get_instance(instance_id)
+            except ServiceError:
+                # A rate limit or network blip is not a failed instance: skip this poll.
+                misses += 1
+                if misses >= 6 or time.monotonic() > deadline:
+                    raise
+                sleep(poll_s)
+                continue
+            misses = 0
             if inst is None:
                 raise ServiceError(f"Instance {instance_id} disappeared")
             if on_update:

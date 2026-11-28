@@ -61,6 +61,7 @@ class LlamaCppEngine:
     openai_base_path = "/v1"
     summary = "the reference GGUF server; runs any quantization, small image, starts fast"
     api_key = True
+    download_dir = MODEL_DIR
 
     def compatibility(self, details: ModelDetails) -> Compat:
         if details.fmt != "gguf":

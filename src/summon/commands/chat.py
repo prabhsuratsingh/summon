@@ -19,7 +19,8 @@ from summon.deploy.remote import Tunnel
 from summon.engines import registry
 from summon.providers.vast.session import client_from_secrets
 from summon.ui import deploy_wizard
-from summon.ui.cli_support import console, friendly_errors
+from summon.ui import pause as pause_ui
+from summon.ui.cli_support import JSON_HELP, console, emit_json, friendly_errors
 from summon.ui.prompts import Prompter, QuestionaryPrompter
 
 history_app = typer.Typer(help="Saved conversations.", no_args_is_help=True)
@@ -31,14 +32,21 @@ def pick_deployment(name: str | None, prompter: Prompter) -> db.Deployment:
         if dep is None:
             raise SummonError(f"No deployment named '{name}'", hint="See `summon ls`.")
         return dep
-    ready = [d for d in db.list_all(active_only=True) if d.status == "ready"]
+    ready = [d for d in db.list_all(active_only=True) if d.status in ("ready", db.PAUSED)]
     if not ready:
         raise SummonError("No running deployment", hint="Start one with `summon deploy`.")
     if len(ready) == 1:
         return ready[0]
     return prompter.select(
         "Which deployment?",
-        [(f"{d.name}  ({d.model_id} on {d.gpu_name})", d) for d in ready],
+        [
+            (
+                f"{d.name}  ({d.model_id} on {d.gpu_name})"
+                + ("  - paused, resumes first" if d.status == db.PAUSED else ""),
+                d,
+            )
+            for d in ready
+        ],
     )
 
 
@@ -57,6 +65,14 @@ def chat(
         raise SummonError("--math must be unicode or raw")
     prompter = QuestionaryPrompter()
     dep = pick_deployment(name, prompter)
+    if dep.status == db.PAUSED:
+        with client_from_secrets() as client:
+            running = pause_ui.resume_deployment(console, prompter, client, dep)
+            if running is not None:
+                deploy_wizard.finish(
+                    console, prompter, client, running, deploy_wizard.DeployOptions(keep=keep)
+                )
+        return
     api_key = secrets.get_deployment_key(dep.name)
     if not api_key:
         raise SummonError(f"No API key stored for {dep.name}")
@@ -96,9 +112,13 @@ def chat(
 def history_list(
     limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=500)] = 20,
     model: Annotated[str | None, typer.Option("--model", "-m", help="Only this model.")] = None,
+    json_: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
 ) -> None:
     """Recent conversations."""
     convs = history.list_recent(limit, model)
+    if json_:
+        emit_json(convs)
+        return
     if not convs:
         console.print("No saved conversations.")
         return

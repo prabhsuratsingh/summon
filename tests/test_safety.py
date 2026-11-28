@@ -286,7 +286,8 @@ def test_normal_end_asks_and_keep_is_reported() -> None:
         )
     )  # fmt: skip
     out, buf = console()
-    deploy_wizard.end_of_session(out, vast, dep, ScriptedPrompter([False]), keep=False, reason=None)  # type: ignore[arg-type]
+    prompter = ScriptedPrompter(["keep"])
+    deploy_wizard.end_of_session(out, vast, dep, prompter, keep=False, reason=None)  # type: ignore[arg-type]
     assert vast.destroyed == [] and "keeps running and billing" in buf.getvalue()
 
 

@@ -4,7 +4,7 @@ from typing import Any
 
 import httpx
 import pytest
-from deploy_fakes import FakeSsh, FakeTunnel, FakeVast, new_deployment, offer, status
+from deploy_fakes import FakeSsh, FakeTunnel, FakeVast, instance, new_deployment, offer, status
 
 from summon.core import db
 from summon.deploy.orchestrator import DeployError, Orchestrator, Timeouts
@@ -162,3 +162,91 @@ def test_overall_engine_timeout() -> None:
     orch, _ = make(vast, ssh, ready_after=10_000, timeouts=Timeouts(engine_s=60, poll_s=5))
     with pytest.raises(DeployError, match="not ready after"):
         orch.run(new_deployment(), SPEC, offer(), disk_gib=40)
+
+
+class PollingVast(FakeVast):
+    """wait_until that keeps polling like the real client (the plain fake checks once)."""
+
+    def wait_until(
+        self,
+        instance_id: int,
+        predicate: Any,
+        *,
+        timeout_s: float,
+        poll_s: float = 5.0,
+        on_update: Any = None,
+        sleep: Any = None,
+    ) -> Any:
+        for _ in range(int(timeout_s // poll_s) + 1):
+            inst = self.instances[instance_id]
+            if on_update:
+                on_update(inst)
+            if predicate(inst):
+                return inst
+            sleep(poll_s)
+        raise AssertionError("polled past the timeout")
+
+
+def test_host_that_never_starts_the_container_is_dropped_early() -> None:
+    vast = PollingVast()
+    orch, _ = make(vast, FakeSsh([status("")]), timeouts=Timeouts(no_start_s=600, poll_s=5))
+    dep = new_deployment()
+    orch.create(dep, SPEC, offer(), disk_gib=40)
+    assert dep.instance_id is not None
+    vast.instances[dep.instance_id] = instance(dep.instance_id, actual_status=None)
+    with pytest.raises(DeployError, match="has not started the instance after 10 minutes") as info:
+        orch.wait_instance(dep)
+    assert info.value.host_problem
+    assert 600 < orch.clock() < 25 * 60  # well before the 25-minute image timeout
+
+
+def test_a_host_that_reports_progress_gets_the_full_image_timeout() -> None:
+    vast = PollingVast()
+    orch, _ = make(vast, FakeSsh([status("")]), timeouts=Timeouts(no_start_s=60, poll_s=5))
+    dep = new_deployment()
+    orch.create(dep, SPEC, offer(), disk_gib=40)
+    assert dep.instance_id is not None
+    iid = dep.instance_id
+    vast.instances[iid] = instance(iid, actual_status=None, status_msg="Pulling fs layer")
+    calls = {"n": 0}
+    original = orch.progress
+
+    def progress(phase: Phase, detail: str) -> None:
+        calls["n"] += 1
+        if calls["n"] == 40:  # image pulled after ~3 minutes
+            vast.instances[iid] = instance(iid)
+        original(phase, detail)
+
+    orch.progress = progress
+    assert orch.wait_instance(dep).is_running
+
+
+# vLLM's FP4 AutoTuner bar, live: the log ends without a newline, so the old status
+# command glued the log marker onto it and the deploy failed with "never started".
+AUTOTUNER = "[AutoTuner]: Tuning fp8_gemm:   0%|          | 0/16 [00:00<?, ?profiling/s]"
+
+
+def test_marker_glued_to_a_progress_bar_still_counts() -> None:
+    from summon.deploy.orchestrator import parse_status
+
+    out = (
+        f"INFO loading\r{AUTOTUNER}__SUMMON_LOG__\n__SUMMON_EXIT__=\n__SUMMON_BYTES__=20100000000\n"
+    )
+    s = parse_status(out)
+    assert s.log_exists and s.exit_code is None and s.downloaded == 20_100_000_000
+    assert s.last_line == AUTOTUNER
+
+
+def test_status_command_ends_the_log_before_its_markers() -> None:
+    from summon.deploy.orchestrator import status_command
+
+    command = status_command("/workspace/huggingface")
+    assert command.index("echo; ") < command.index("&& echo __SUMMON_LOG__")
+
+
+def test_a_long_load_after_the_log_appeared_is_not_never_started() -> None:
+    glued = f"{AUTOTUNER}__SUMMON_LOG__\n__SUMMON_EXIT__=\n"
+    ssh = FakeSsh([status("Loading safetensors checkpoint shards"), glued])
+    orch, _ = make(FakeVast(), ssh, ready_after=120, timeouts=Timeouts(engine_start_s=60, poll_s=5))
+    running = orch.run(new_deployment(), SPEC, offer(), disk_gib=40)  # 10 min of tuning
+    assert running.deployment.status == "ready"

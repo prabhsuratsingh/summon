@@ -1,24 +1,246 @@
 # summon
 
-Summon open LLMs from Hugging Face onto rented Vast.ai GPUs, served by vLLM, SGLang, Ollama or
-llama.cpp, and chat with them from your terminal.
+Run open LLMs from Hugging Face on a rented Vast.ai GPU and chat with them in your terminal.
 
-> Status: early development. Working so far: `summon init` (credentials), `summon config`, `summon models search|info|pick`, `summon gpus search`, `summon vast instances|rent|destroy|logs`, `summon deploy` (vLLM, SGLang, llama.cpp, Ollama; GGUF quantizations), `summon ls|destroy|tunnel|logs`, `summon chat` (streaming REPL with Unicode math), `summon history`, `summon credits`, idle auto-destroy and an on-instance safety net. See [PLAN.md](PLAN.md) for the roadmap.
+You pick a model, summon picks an engine (vLLM, SGLang, llama.cpp or Ollama) and finds a GPU
+that fits it. You confirm the price, and a few minutes later you are chatting. When you are
+done, summon destroys the GPU so billing stops.
+
+```
+$ summon deploy -m Qwen/Qwen2.5-7B-Instruct
+Engine: vLLM (vllm/vllm-openai:v0.34.0)
+Needs >= 21.4 GB VRAM per GPU and 55 GB disk at 32,768 tokens of context.
+...
+✓ Rent the GPU                 0s
+✓ Start the engine image    4m17s
+✓ Connect over SSH             3s
+✓ Download the weights        58s
+✓ Load into GPU memory        41s
+✓ Ready
+> what is the integral of x² from 0 to 3?
+```
+
+## What you need
+
+- **[uv](https://docs.astral.sh/uv/getting-started/installation/)**, which installs summon and
+  its Python.
+- **A Vast.ai account with credit.** A few dollars goes a long way: small models run on
+  $0.05–0.20/hr GPUs.
+- **An OpenSSH client**, which summon uses to reach the GPU. macOS and Linux have one. On
+  Windows: Settings > Apps > Optional features > OpenSSH Client.
+- **A Hugging Face account (optional).** You only need a token for gated models such as Llama
+  and Gemma.
 
 ## Install
 
-summon is installed from this git repository (it is not published on PyPI). You need
-[uv](https://docs.astral.sh/uv/getting-started/installation/).
+summon is installed from this git repository. It is not on PyPI.
 
 ```bash
-uv tool install git+<repo-url>    # installs the `summon` command globally
-summon --help
+uv tool install git+<repo-url>    # installs the `summon` command
+summon init                       # Vast.ai key, SSH key, optional Hugging Face token
 
 uv tool upgrade summon            # update to the latest commit
 uv tool uninstall summon          # remove
 ```
 
-To install a specific branch or tag, append it: `git+<repo-url>@v0.1.0`.
+To install a branch or tag, add it to the URL: `git+<repo-url>@v0.1.0`.
+
+`summon init` checks each credential as you enter it. It creates an SSH key for summon and
+registers it with Vast.ai. It stores the secrets in your system keyring.
+
+## Quick start
+
+Run `summon` with no arguments for a menu. Every item in it is also a command:
+
+```
+summon 0.1.0 - open LLMs on rented GPUs
+nothing running
+? What would you like to do?
+❯ Deploy a new model
+  Past deployments
+  Saved conversations
+  Credits and spending
+  Settings
+  Credentials
+  Quit
+```
+
+The deploy wizard has four steps:
+
+1. **Model.** Search Hugging Face. For GGUF repos, also pick a quantization.
+2. **Engine.** The recommended engine is preselected. You also choose the context length.
+3. **GPU.** Pick from offers that fit the model. Each shows its price, reliability and
+   download speed.
+4. **Confirm.** Nothing is rented until you say yes.
+
+After the model loads, the chat opens. When you leave, summon asks what to do with the
+instance: destroy it (the default), pause it, or keep it running.
+
+### Pause and resume
+
+The slow part of a deploy is usually the host downloading the engine image and the weights.
+`summon pause NAME` stops the GPU but keeps the instance's disk. Only the disk bills, a few
+cents a day for a small model. `summon resume NAME` (or `summon chat NAME`) starts it again
+and skips both downloads.
+
+While it is paused, the GPU is free for someone else to rent. If it is taken when you
+resume, summon pauses the instance again and offers to deploy the same model on another
+GPU. Interruptible instances can't be paused.
+
+## Choosing a model and engine
+
+| Engine | Serves | Pick it when | Runs on |
+| --- | --- | --- | --- |
+| **vLLM** | safetensors, AWQ, GPTQ, FP8 | default for non-GGUF models | Ampere or newer (RTX 30xx+, A100...) |
+| **SGLang** | safetensors, AWQ, GPTQ, FP8 | long multi-turn chats (reuses the conversation prefix) | Ampere or newer |
+| **llama.cpp** | GGUF | default for GGUF; cheapest GPUs, fastest start | Pascal or newer (GTX 10xx+) |
+| **Ollama** | GGUF (single file, ungated) | you prefer Ollama | Pascal or newer |
+
+Tips:
+
+- **Quantized models are much cheaper and faster to start.** A 32B model is about 65 GB in
+  full precision, which takes a long time to download and needs an 80 GB GPU. An AWQ or GGUF
+  Q4_K_M version is about 19 GB, downloads 3× faster and fits a 24 GB card.
+- **Size before you rent.** `summon models info <repo>` shows the exact size and the VRAM
+  needed at each context length.
+- **Big models can span several GPUs.** If no single GPU fits, the wizard offers to split the
+  model across 2, 4 or 8 GPUs. It only offers counts the model can actually be split into. To
+  ask for this directly, use `--gpus N`.
+
+## Costs and safety
+
+You pay Vast.ai by the second from the moment a GPU is rented. summon is built so that nothing
+keeps billing without you knowing:
+
+- **Before renting:** the confirm step shows the $/hr price and how many hours your balance
+  covers. Offers above `budget.max_dph` ($2/hr by default) are never shown.
+- **During the deploy:** summon shows download progress, speed and time left. A stuck download
+  stops after 10 minutes, and summon offers another machine. Slow downloads get a warning with
+  the cost of waiting.
+- **While chatting:** after 30 minutes idle, summon destroys the instance
+  (`deploy.idle_timeout_minutes`), or pauses it if `deploy.idle_action` is `pause`.
+- **While paused:** only the disk bills. `summon ls` shows its $/hr.
+- **If your laptop disappears:** a watchdog on the instance destroys it after 120 minutes
+  without contact from summon (`deploy.orphan_timeout_minutes`). It uses the key Vast gives
+  that instance, never your account key.
+- **Checking spend:** `summon credits` shows your balance, current burn rate and what summon
+  has spent. `summon ls` lists everything still running.
+- **Other instances:** summon only ever destroys instances it created. They are labelled
+  `summon:<name>`.
+
+**Interruptible GPUs** (`summon deploy --interruptible`) cost about 20% less. summon bids
+slightly above the minimum price. If someone outbids you, the instance stops mid-chat, and its
+disk keeps billing until you run `summon destroy`. Bids are best effort: in testing, two of
+three machines were outbid within minutes. If that happens during a deploy, summon moves on
+to another machine.
+
+## Chatting
+
+`summon chat [NAME]` opens a chat with a running deployment. Replies stream as Markdown, and
+LaTeX math is shown as Unicode (`∫₀³ x² dx = 9`). Conversations are saved locally.
+
+| Command | What it does |
+| --- | --- |
+| `/new`, `/load <id>`, `/history` | start, continue or list conversations |
+| `/system <text>` | set the system prompt |
+| `/temp <0-2>`, `/max <n>` | temperature and maximum tokens per reply |
+| `/retry`, `/compact` | regenerate the last reply; drop old turns to free context |
+| `/math unicode\|raw` | Unicode math or the raw LaTeX source |
+| `/export md\|json [file]` | save the conversation to a file |
+| `/cost`, `/model`, `/logs` | session cost; deployment details; engine log |
+| `/exit` or Ctrl+D | leave (asks whether to destroy the instance) |
+
+Multi-line input: Esc then Enter, or start and end the message with `"""`. Ctrl+C stops the
+reply that is being generated.
+
+Every deployment is also an OpenAI-compatible API. `summon tunnel NAME` opens it on
+`localhost` and prints the URL and key for other tools.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `summon` | interactive menu |
+| `summon init [--check]` | set up or check credentials |
+| `summon deploy` | the deploy wizard (see the options below) |
+| `summon chat [NAME]` | chat with a running deployment |
+| `summon ls [--all]` | deployments with status, $/hr and cost so far |
+| `summon status [NAME]` | one deployment in detail: download progress and recent log |
+| `summon logs [NAME] [-f]` | engine log; `-f` follows it |
+| `summon tunnel NAME` | OpenAI-compatible endpoint on localhost |
+| `summon pause NAME` | stop the GPU but keep the disk (image + weights); only storage bills |
+| `summon resume NAME` | start a paused deployment again, then chat |
+| `summon destroy NAME` | destroy the instance and stop billing |
+| `summon credits` | balance, burn rate, hours left, spent by summon |
+| `summon history list\|show\|export\|delete` | saved conversations |
+| `summon models search\|info\|pick` | find and size Hugging Face models |
+| `summon gpus search` | browse Vast.ai offers (`--model` sizes the search for you) |
+| `summon config show\|get\|set\|path` | settings |
+| `summon vast instances\|rent\|destroy\|logs` | low-level Vast.ai control |
+
+Commands that take `NAME` work without it when only one deployment is active.
+
+`summon deploy` options:
+
+| Option | What it does |
+| --- | --- |
+| `-m, --model REPO` | skip the search |
+| `-e, --engine NAME` | vllm, sglang, llamacpp or ollama |
+| `--variant Q4_K_M` | GGUF quantization |
+| `--context N` | context length in tokens |
+| `--gpus N` | split the model across N GPUs |
+| `--gpu "RTX 4090"`, `--country US` | filter offers (both repeatable) |
+| `--max-price X` | $/hr cap |
+| `--offer ID` | rent this offer from `summon gpus search` |
+| `--interruptible` | bid for a cheaper GPU that can be stopped |
+| `--keep` | leave the instance running at the end |
+| `-y, --yes` | no prompts: cheapest fitting GPU, then a test message, then destroy |
+
+### Scripting
+
+`--yes` runs a deploy with no questions. `--json` on `ls`, `status`, `credits`, `gpus search`,
+`models search` and `history list` prints plain JSON:
+
+```bash
+summon deploy -m Qwen/Qwen2.5-0.5B-Instruct-GGUF --variant Q4_K_M --yes --keep
+summon ls --json | jq -r '.deployments[] | "\(.name) \(.status) \(.instance.cost_so_far)"'
+summon credits --json | jq .balance
+```
+
+## Settings
+
+`summon config show` lists every setting. `summon config set KEY VALUE` changes one, and the
+value `none` restores the default.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `budget.max_dph` | 2.0 | never show offers above this $/hr |
+| `budget.min_balance` | 1.0 | warn below this balance |
+| `budget.min_hours` | 0.25 | refuse to rent if your balance lasts less than this |
+| `deploy.idle_timeout_minutes` | 30 | destroy after this long idle in chat (0 = never) |
+| `deploy.orphan_timeout_minutes` | 120 | on-instance watchdog (0 = off) |
+| `deploy.download_stall_minutes` | 10 | a download with no progress for this long is stuck (0 = off) |
+| `deploy.max_download_minutes` | 45 | warn when a download will take longer than this (0 = off) |
+| `deploy.idle_action` | destroy | what the idle timeout does: `destroy` or `pause` |
+| `deploy.destroy_on_exit` | true | make "destroy" the default when chat ends |
+| `deploy.default_engine` | - | preselect an engine in the wizard |
+| `chat.math` | unicode | `unicode` or `raw` |
+| `chat.temperature`, `chat.max_tokens`, `chat.system_prompt` | 0.7, 2048, - | chat defaults |
+
+Every setting can also come from an environment variable, for example
+`SUMMON_BUDGET__MAX_DPH=1.0`. `summon config path` shows where the config file, local
+database and secrets are kept.
+
+## Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| "Download the weights" is slow or stuck | The host's network is slow. summon shows the speed, offers another machine after 10 minutes with no progress, and warns when the estimate is long. A quantized model downloads much faster. |
+| "No GPU offers with >= N GB" | Use a shorter `--context`, a quantized model or a higher `--max-price`. If the wizard offers it, split the model across several GPUs. |
+| The engine fails while loading | summon shows the reason and the end of the log. Out-of-memory errors mean a smaller context or a bigger GPU. "Not supported" means trying another engine. |
+| An interruptible instance stopped | It was probably outbid. Run `summon destroy NAME` to stop the disk billing, then deploy again. |
+| `ssh was not found` | Install the OpenSSH client (see What you need). |
+| Gated model refused | Accept the licence on the model's Hugging Face page, then run `summon init --check`. |
 
 ## Development
 
@@ -28,8 +250,11 @@ Requires uv and Python 3.11+.
 git clone <repo-url> && cd cloud-llm-tool
 uv sync                 # create .venv and install dependencies
 uv run summon --help    # run the CLI from source
-uv run pytest           # tests
+uv run pytest           # tests (no network, no GPUs)
 uv run ruff check .     # lint
 uv run ruff format .    # format
 uv run mypy             # type check
 ```
+
+[PLAN.md](PLAN.md) has the design: architecture, the engine abstraction, the deploy state
+machine and the decisions behind them.

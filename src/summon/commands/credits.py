@@ -1,5 +1,7 @@
 """``summon credits``: balance, burn rate, hours left, what summon has spent."""
 
+from typing import Annotated
+
 import typer
 from rich.table import Table
 
@@ -7,14 +9,44 @@ from summon import billing
 from summon.core import config
 from summon.providers.vast.client import LABEL_PREFIX
 from summon.providers.vast.session import client_from_secrets
-from summon.ui.cli_support import console, friendly_errors
+from summon.ui.cli_support import JSON_HELP, console, emit_json, friendly_errors
 
 
-def credits() -> None:
+def credits(
+    json_: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+) -> None:
     """Show Vast.ai balance, burn rate and hours left."""
     with client_from_secrets() as client, console.status("Checking Vast.ai..."):
         acct = billing.account(client)
     settings = config.load()
+    if json_:
+        spent = billing.spent_by_summon()
+        emit_json(
+            {
+                "balance": acct.credit,
+                "burn_per_hour": round(acct.burn, 4),
+                "summon_burn_per_hour": round(acct.summon_burn, 4),
+                "hours_left": acct.hours_left,
+                "spent_by_summon": {
+                    "total": round(spent.total, 4),
+                    "deployments": spent.deployments,
+                },
+                "billing_instances": [
+                    {
+                        "id": i.id,
+                        "label": i.label,
+                        "summon": (i.label or "").startswith(LABEL_PREFIX),
+                        "gpu": i.gpu_name,
+                        "status": i.status,
+                        "dph_total": i.dph_total,
+                        "uptime_hours": round(i.uptime_hours, 4),
+                        "cost_so_far": round(i.cost_so_far, 4),
+                    }
+                    for i in acct.billing
+                ],
+            }
+        )
+        return
 
     if acct.billing:
         table = Table(title="Instances costing money", header_style="bold")

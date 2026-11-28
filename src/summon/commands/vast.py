@@ -19,7 +19,7 @@ from summon.providers.vast.models import Instance
 from summon.providers.vast.query import OfferQuery
 from summon.providers.vast.session import client_from_secrets
 from summon.ui import tables
-from summon.ui.cli_support import console, friendly_errors
+from summon.ui.cli_support import JSON_HELP, console, emit_json, friendly_errors
 from summon.ui.prompts import QuestionaryPrompter
 
 gpus_app = typer.Typer(help="Find rentable GPUs on Vast.ai.", no_args_is_help=True)
@@ -68,6 +68,7 @@ def gpus_search(
         str, typer.Option("--sort", help="price|reliability|download|dlperf")
     ] = "price",
     limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=100)] = 15,
+    json_: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
 ) -> None:
     """Cheapest matching offers. Use --model to size the search automatically."""
     if sort not in ("price", "reliability", "download", "dlperf"):
@@ -110,6 +111,21 @@ def gpus_search(
     )
     with client_from_secrets() as client, console.status("Searching Vast.ai..."):
         offers = client.search_offers(query)
+    if json_:
+        emit_json(
+            [
+                {
+                    **o.model_dump(mode="json"),
+                    "gpu_label": o.gpu_label,
+                    "price_per_hour": o.bid_dph_total() if interruptible else o.dph_total,
+                    "bid_price": o.bid_price() if interruptible else None,
+                }
+                for o in offers
+            ]
+        )
+        if not offers:
+            raise typer.Exit(code=1)
+        return
     if not offers:
         console.print(
             "[yellow]No offers match.[/] Loosen --max-price, --min-reliability or --min-down."

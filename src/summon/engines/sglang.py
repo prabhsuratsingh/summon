@@ -10,6 +10,8 @@ import re
 
 from summon.engines.base import (
     COMMON_FAILURES,
+    HF_ENV,
+    HF_HOME,
     Compat,
     DeploySpec,
     Failure,
@@ -59,6 +61,7 @@ class SglangEngine:
     openai_base_path = "/v1"
     summary = "fast multi-turn chat (reuses the conversation prefix); safetensors/AWQ/GPTQ/FP8"
     api_key = True
+    download_dir = HF_HOME
 
     def compatibility(self, details: ModelDetails) -> Compat:
         if details.fmt == "gguf":
@@ -104,7 +107,7 @@ class SglangEngine:
         return render_onstart(
             command,
             secrets,
-            env={"HF_HUB_DISABLE_TELEMETRY": "1"},
+            env=HF_ENV,
             orphan_minutes=spec.orphan_minutes,
         )
 

@@ -55,6 +55,7 @@ class ArchConfig:
     head_dim: int
     max_context: int | None = None
     architecture: str | None = None
+    num_heads: int | None = None  # attention heads: tensor parallelism must divide them
 
     def kv_bytes_per_token(self, dtype_bytes: int = KV_DTYPE_BYTES) -> int:
         # 2 = one key + one value vector per layer per KV head

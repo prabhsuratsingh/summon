@@ -66,6 +66,7 @@ class OllamaEngine:
     openai_base_path = "/v1"
     summary = "simplest GGUF runner; public repos and single-file quantizations only"
     api_key = False
+    download_dir = MODEL_DIR
 
     def compatibility(self, details: ModelDetails) -> Compat:
         if details.fmt != "gguf":

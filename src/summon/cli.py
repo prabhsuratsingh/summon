@@ -1,5 +1,6 @@
 """Command-line entry point."""
 
+import sys
 from typing import Annotated
 
 import keyring
@@ -15,7 +16,7 @@ from summon.core import config, paths
 from summon.hub.inspect import inspect_model
 from summon.hub.search import search_models
 from summon.ui import init_wizard, model_picker, tables
-from summon.ui.cli_support import console, friendly_errors
+from summon.ui.cli_support import JSON_HELP, console, emit_json, friendly_errors
 from summon.ui.prompts import QuestionaryPrompter
 
 app = typer.Typer(
@@ -57,8 +58,14 @@ def main(
 ) -> None:
     """Run without a command to open the interactive menu."""
     if ctx.invoked_subcommand is None:
-        console.print(f"[bold]summon[/] {__version__}")
-        console.print("The interactive menu arrives in a later phase. Try [cyan]summon --help[/].")
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            # scripts, pipes, CI: no menu to answer
+            console.print(f"[bold]summon[/] {__version__}")
+            console.print("Not a terminal, so no menu. Commands: [cyan]summon --help[/]")
+            return
+        from summon.ui import menu
+
+        menu.main_menu(console, QuestionaryPrompter())
 
 
 # --------------------------------------------------------------------------- init
@@ -147,6 +154,7 @@ def models_search(
         bool, typer.Option("--all", help="Include base (non-instruct) models.")
     ] = False,
     no_gated: Annotated[bool, typer.Option("--no-gated", help="Hide gated models.")] = False,
+    json_: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
 ) -> None:
     """Search text-generation models, most downloaded first."""
     with console.status("Searching Hugging Face..."):
@@ -157,6 +165,11 @@ def models_search(
             instruct_only=not all_models,
             include_gated=not no_gated,
         )
+    if json_:
+        emit_json(results)
+        if not results:
+            raise typer.Exit(code=1)
+        return
     if not results:
         console.print("[yellow]No matching models.[/] Try a broader query or --all.")
         raise typer.Exit(code=1)

@@ -50,3 +50,32 @@ def variant_compatibility(engine: Engine, variant: GgufVariant | None) -> Compat
 
 def min_compute_cap(engine: Engine, details: ModelDetails) -> int:
     return engine.min_compute_cap_for(details)
+
+
+TP_ENGINES = ("vllm", "sglang")  # split each layer across GPUs (tensor parallelism)
+GPU_COUNTS = (2, 4, 8)  # what Vast machines come with
+
+
+def multi_gpu_problem(engine: Engine, details: ModelDetails, num_gpus: int) -> str | None:
+    """Why ``engine`` cannot split this model across ``num_gpus`` GPUs, or None.
+
+    vLLM and SGLang divide every layer's attention heads between the GPUs, so the head
+    counts must divide evenly. llama.cpp and Ollama give each GPU whole layers instead,
+    which works with any count.
+    """
+    if num_gpus <= 1 or engine.name not in TP_ENGINES:
+        return None
+    arch = details.arch
+    if arch is None or arch.num_heads is None:
+        return None  # unknown; the engine itself will say so if it cannot
+    if arch.num_heads % num_gpus:
+        return f"its {arch.num_heads} attention heads do not split across {num_gpus} GPUs"
+    kv = arch.num_kv_heads
+    if (kv % num_gpus) if kv >= num_gpus else (num_gpus % kv):
+        return f"its {kv} key/value heads do not split across {num_gpus} GPUs"
+    return None
+
+
+def gpu_counts(engine: Engine, details: ModelDetails) -> list[int]:
+    """GPU counts (above one) this engine can split this model across."""
+    return [n for n in GPU_COUNTS if multi_gpu_problem(engine, details, n) is None]

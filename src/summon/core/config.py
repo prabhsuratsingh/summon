@@ -48,6 +48,20 @@ class DeploySettings(BaseModel):
         ge=0,
         description="Instance destroys itself after this long without contact (0 = never).",
     )
+    download_stall_minutes: int = Field(
+        default=10,
+        ge=0,
+        description="Weight download with no progress this long counts as stuck (0 = never).",
+    )
+    max_download_minutes: int = Field(
+        default=45,
+        ge=0,
+        description="Warn when the weight download will take longer than this (0 = never).",
+    )
+    idle_action: Literal["destroy", "pause"] = Field(
+        default="destroy",
+        description="What the idle timeout does: destroy, or pause (keeps image and weights).",
+    )
     destroy_on_exit: bool = Field(
         default=True, description="Offer to destroy the instance when chat ends."
     )

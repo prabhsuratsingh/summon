@@ -25,6 +25,7 @@ from summon.deploy.orchestrator import (
     DeployError,
     Orchestrator,
     Running,
+    Timeouts,
     new_api_key,
     new_name,
     watchdog_status,
@@ -36,12 +37,16 @@ from summon.hub.inspect import Access, GgufVariant, ModelDetails, inspect_model
 from summon.providers.vast.client import OfferUnavailableError, VastClient
 from summon.providers.vast.models import Offer
 from summon.providers.vast.query import OfferQuery
-from summon.ui import model_picker, tables
+from summon.ui import model_picker, pause, tables
 from summon.ui.progress import ProgressView
 from summon.ui.prompts import Aborted, Prompter
 
 MAX_ATTEMPTS = 3
 _CANCEL = -1
+
+
+class NoOffersError(SummonError):
+    """No offer matches the plan (the wizard may then offer more GPUs)."""
 
 
 @dataclass
@@ -55,6 +60,7 @@ class DeployOptions:
     max_price: float | None = None
     offer_id: int | None = None
     variant: str | None = None  # GGUF quantization, e.g. Q4_K_M
+    interruptible: bool = False  # bid price: cheaper, but can be outbid and stopped
     yes: bool = False  # no prompts: cheapest offer, auto-retry, keep defaults
     keep: bool = False  # leave the instance running at the end
 
@@ -74,6 +80,10 @@ class Plan:
         return self.engine.served_name(
             self.details.repo_id, self.variant.label if self.variant else None
         )
+
+    @property
+    def download_bytes(self) -> int | None:
+        return self.variant.size_bytes if self.variant else self.details.weights_bytes
 
     @property
     def model_label(self) -> str:
@@ -233,6 +243,7 @@ def offer_query(plan: Plan, opts: DeployOptions, max_dph: float, exclude: list[i
         gpu_names=opts.gpu_names,
         countries=opts.countries,
         exclude_machine_ids=exclude,
+        interruptible=opts.interruptible,
         limit=10,
     )
 
@@ -247,7 +258,7 @@ def choose_offer(
     exclude: list[int],
 ) -> Offer:
     if opts.offer_id is not None and not exclude:
-        offer = client.get_offer(opts.offer_id, plan.disk_gib)
+        offer = client.get_offer(opts.offer_id, plan.disk_gib, opts.interruptible)
         if offer is None:
             raise SummonError(f"Offer {opts.offer_id} is no longer available", hint="Search again.")
         if offer.vram_gib < plan.vram_per_gpu * 0.99:
@@ -255,9 +266,9 @@ def choose_offer(
                 f"[yellow]Warning:[/] {offer.vram_gib:.0f} GB is less than the "
                 f"{plan.vram_per_gpu:.1f} GB this model needs at this context."
             )
-        if offer.dph_total > max_dph:
+        if price(offer, opts) > max_dph:
             raise SummonError(
-                f"Offer costs ${offer.dph_total:.3f}/hr, above your ${max_dph:.2f}/hr limit",
+                f"Offer costs ${price(offer, opts):.3f}/hr, above your ${max_dph:.2f}/hr limit",
                 hint="Pass --max-price or raise `budget.max_dph` with `summon config set`.",
             )
         return offer
@@ -265,8 +276,9 @@ def choose_offer(
     with console.status("Searching Vast.ai..."):
         offers = client.search_offers(offer_query(plan, opts, max_dph, exclude))
     if not offers:
-        raise SummonError(
-            f"No GPU offers with >= {plan.vram_per_gpu:.1f} GB under ${max_dph:.2f}/hr",
+        machines = f"{plan.num_gpus}-GPU machines" if plan.num_gpus > 1 else "GPU offers"
+        raise NoOffersError(
+            f"No {machines} with >= {plan.vram_per_gpu:.1f} GB per GPU under ${max_dph:.2f}/hr",
             hint="Try a shorter --context, a quantized model, --max-price, or fewer filters.",
         )
     if opts.yes:
@@ -274,15 +286,66 @@ def choose_offer(
     console.print(
         tables.offers_table(
             offers,
+            interruptible=opts.interruptible,
+            download_bytes=plan.download_bytes,
             title=f"GPUs with >= {plan.vram_per_gpu:.1f} GB, {plan.disk_gib:.0f} GB disk",
         )
     )
-    choices = [(tables.offer_choice_label(o), i) for i, o in enumerate(offers)]
+    choices = [(tables.offer_choice_label(o, opts.interruptible), i) for i, o in enumerate(offers)]
     choices.append(("Cancel", _CANCEL))
     index = prompter.select("Pick a GPU (cheapest first):", choices, default=0)
     if index == _CANCEL:
         raise SummonError("Cancelled")
     return offers[index]
+
+
+def price(offer: Offer, opts: DeployOptions) -> float:
+    """$/hr for this rental, storage included."""
+    return offer.bid_dph_total() if opts.interruptible else offer.dph_total
+
+
+def choose_gpus_and_offer(
+    console: Console,
+    prompter: Prompter,
+    client: VastClient,
+    plan: Plan,
+    opts: DeployOptions,
+    max_dph: float,
+) -> tuple[Plan, Offer]:
+    """The GPU step. When no single GPU fits, offer to split the model across several."""
+    try:
+        return plan, choose_offer(console, prompter, client, plan, opts, max_dph, [])
+    except NoOffersError as exc:
+        counts = registry.gpu_counts(plan.engine, plan.details)
+        if plan.num_gpus > 1 or opts.offer_id is not None or not counts:
+            raise
+        options = {
+            n: make_plan(plan.details, plan.engine, plan.context, n, plan.variant) for n in counts
+        }
+        if opts.yes:  # renting several GPUs is the user's call, not a silent fallback
+            n = counts[0]
+            raise SummonError(
+                exc.message,
+                hint=f"Split it across GPUs with --gpus {n} "
+                f"(>= {options[n].vram_per_gpu:.1f} GB each), or: {exc.hint}",
+            ) from exc
+        console.print(f"[yellow]{exc.message}.[/]")
+        choices = [
+            (f"{n} GPUs with >= {p.vram_per_gpu:.1f} GB each", n) for n, p in options.items()
+        ]
+        n = prompter.select(
+            "Split the model across several GPUs?",
+            [*choices, ("Cancel", _CANCEL)],
+            default=counts[0],
+        )
+        if n == _CANCEL:
+            raise SummonError("Cancelled") from exc
+        plan = options[n]
+        console.print(
+            f"Needs {n} GPUs with >= [bold]{plan.vram_per_gpu:.1f} GB[/] each "
+            f"({plan.engine.label} splits the model between them)."
+        )
+        return plan, choose_offer(console, prompter, client, plan, opts, max_dph, [])
 
 
 def confirm_cost(
@@ -295,17 +358,26 @@ def confirm_cost(
 ) -> bool:
     settings = config.load()
     credit = client.current_user().available_credit
-    hours = (
-        f"  (≈ {credit / offer.dph_total:.0f} h of credit)" if credit and offer.dph_total else ""
+    dph = price(offer, opts)
+    hours = f"  (≈ {credit / dph:.0f} h of credit)" if credit and dph else ""
+    each = " each" if offer.num_gpus > 1 else ""
+    kind = " · [yellow]interruptible[/]" if opts.interruptible else ""
+    dl_cost = offer.download_cost(plan.download_bytes)
+    dl_line = (
+        f"Downloading the weights ({(plan.download_bytes or 0) / 1e9:.1f} GB) costs "
+        f"~${dl_cost:.2f} on this host (${offer.inet_down_cost or 0:.3f}/GB)\n"
+        if dl_cost >= 0.01
+        else ""
     )
     console.print(
         Panel(
             Text.from_markup(
                 f"[bold]{plan.model_label}[/] · {plan.engine.label} · "
                 f"{plan.context // 1024}k context\n"
-                f"[bold]{offer.gpu_label}[/] {offer.vram_gib:.0f} GB in {offer.country or '?'} · "
-                f"disk {plan.disk_gib:.0f} GB\n"
-                f"[bold]${offer.dph_total:.3f}/hr[/] · balance "
+                f"[bold]{offer.gpu_label}[/] {offer.vram_gib:.0f} GB{each} in "
+                f"{offer.country or '?'} · disk {plan.disk_gib:.0f} GB\n"
+                f"{dl_line}"
+                f"[bold]${dph:.3f}/hr[/]{kind} · balance "
                 f"{f'${credit:.2f}' if credit is not None else '?'}{hours}\n"
                 "[dim]First start downloads the engine image and the weights; "
                 "you pay from the moment the GPU is rented.[/]"
@@ -314,11 +386,16 @@ def confirm_cost(
             expand=False,
         )
     )
-    if credit is not None and offer.dph_total * settings.budget.min_hours > credit:
+    if credit is not None and dph * settings.budget.min_hours > credit:
         raise SummonError(
             f"Balance ${credit:.2f} would last under {settings.budget.min_hours * 60:.0f} minutes "
-            f"at ${offer.dph_total:.3f}/hr",
+            f"at ${dph:.3f}/hr",
             hint="Add credit at https://cloud.vast.ai/billing/ or lower `budget.min_hours`.",
+        )
+    if opts.interruptible:
+        console.print(
+            f"[yellow]Interruptible:[/] summon bids ${offer.bid_price():.3f}/hr. If someone bids "
+            "more, the instance stops mid-chat; its disk keeps billing until you destroy it."
         )
     orphan = settings.deploy.orphan_timeout_minutes
     if orphan:
@@ -348,7 +425,8 @@ def destroy_deployment(
     if dep.instance_id is not None:
         inst = client.get_instance(dep.instance_id)
         if inst is not None:
-            cost = (cost or 0.0) + inst.cost_so_far  # retries add up on one deployment
+            # retries and pause/resume stretches add up on one deployment
+            cost = (cost or 0.0) + billing.current_stretch_cost(dep, inst)
         else:
             cost = (cost or 0.0) + vanished_cost(dep)
         gone = client.destroy_instance(dep.instance_id)
@@ -366,9 +444,11 @@ def destroy_deployment(
 def vanished_cost(dep: db.Deployment) -> float:
     """Cost estimate for an instance that is already gone (e.g. the safety net destroyed it):
     $/hr from creation until the last contact plus the orphan timeout, capped at now."""
+    if dep.status == db.PAUSED:
+        return billing.current_stretch_cost(dep, None)  # stopped: disk only, no watchdog
     if not dep.dph:
         return 0.0
-    start = datetime.fromisoformat(dep.created_at)
+    start = datetime.fromisoformat(dep.running_since or dep.created_at)
     last = datetime.fromisoformat(dep.last_activity_at or dep.ready_at or dep.created_at)
     end = min(
         datetime.now(tz=UTC),
@@ -408,6 +488,8 @@ def _after_failure(
     choices = []
     if can_retry:
         choices.append(("Destroy it and try another machine", "retry"))
+    if exc.resumable:
+        choices.append(("Keep waiting on this machine (still billing)", "wait"))
     choices += [
         ("Destroy it and stop", "stop"),
         ("Keep it running to investigate (still billing)", "keep"),
@@ -442,6 +524,7 @@ def deploy(
             remote_port=plan.engine.port,
             status=Phase.CREATING.value,
             created_at=db.now(),
+            interruptible=opts.interruptible,
         )
     )
     secrets.put_deployment_key(name, api_key)
@@ -455,21 +538,69 @@ def deploy(
         # The host can read anything we send, so the token only goes along when needed.
         hf_token=hub_client.token() if plan.details.gated else None,
         orphan_minutes=settings.deploy.orphan_timeout_minutes,
+        download_bytes=plan.variant.size_bytes if plan.variant else plan.details.weights_bytes,
     )
     if spec.hf_token:
         console.print("[dim]Gated model: your HF token is sent to the instance to download it.[/]")
+    try:
+        return _deploy_attempts(
+            console, prompter, client, plan, offer, opts, max_dph, dep, spec, api_key,
+            orchestrator_factory,
+        )  # fmt: skip
+    finally:
+        _settle(dep)
 
+
+def _settle(dep: db.Deployment) -> None:
+    """A deploy that ends with no instance must not stay "creating" forever (e.g. Ctrl+C or
+    a closed terminal at the "pick another GPU" prompt after a failed attempt)."""
+    fresh = db.get(dep.name)
+    if fresh is not None and fresh.is_active and fresh.instance_id is None:
+        db.update(fresh, status=db.FAILED, error=fresh.error or "ended with no instance running")
+
+
+def _deploy_attempts(
+    console: Console,
+    prompter: Prompter,
+    client: VastClient,
+    plan: Plan,
+    offer: Offer,
+    opts: DeployOptions,
+    max_dph: float,
+    dep: db.Deployment,
+    spec: DeploySpec,
+    api_key: str,
+    orchestrator_factory: Callable[..., Orchestrator],
+) -> Running | None:
+    settings = config.load()
+    name = dep.name
     excluded: list[int] = []
     attempt = 0
+    resume = False
+    view = ProgressView()
+    orch: Orchestrator | None = None
     while True:
-        attempt += 1
-        view = ProgressView()
-        orch = orchestrator_factory(
-            client, plan.engine, key_path=settings.ssh.key_path, progress=view.update
-        )
-        console.print(f"\nDeploying [bold]{name}[/] on {offer.gpu_label} (offer {offer.id})")
+        if not resume:
+            attempt += 1
+            view = ProgressView()
+            orch = orchestrator_factory(
+                client,
+                plan.engine,
+                key_path=settings.ssh.key_path,
+                progress=view.update,
+                warn=lambda message: console.print(f"[yellow]{message}[/]"),
+                interruptible=opts.interruptible,
+                timeouts=Timeouts.from_settings(
+                    settings.deploy.download_stall_minutes, settings.deploy.max_download_minutes
+                ),
+            )
+            console.print(f"\nDeploying [bold]{name}[/] on {offer.gpu_label} (offer {offer.id})")
+        assert orch is not None
         try:
             with Live(view, console=console, refresh_per_second=4, transient=False):
+                if resume:
+                    resume = False
+                    return orch.resume(dep, spec)
                 return orch.run(dep, spec, offer, plan.disk_gib)
         except OfferUnavailableError:
             console.print("[yellow]That offer was just taken.[/] Picking the next one.")
@@ -481,6 +612,10 @@ def deploy(
         except DeployError as exc:
             _show_failure(console, exc)
             action = _after_failure(console, prompter, exc, attempt, opts)
+            if action == "wait":
+                console.print("[dim]Waiting on the same machine (still billing).[/]")
+                resume = True
+                continue
             if action == "keep":
                 db.update(dep, error=exc.message)
                 console.print(
@@ -500,7 +635,7 @@ def deploy(
             secrets.put_deployment_key(name, api_key)
             offer = choose_offer(console, prompter, client, plan, opts, max_dph, excluded)
             if not opts.yes and not prompter.confirm(
-                f"Try {offer.gpu_label} for ${offer.dph_total:.3f}/hr?", default=True
+                f"Try {offer.gpu_label} for ${price(offer, opts):.3f}/hr?", default=True
             ):
                 db.update(dep, status=db.FAILED, destroyed_at=db.now())
                 return None
@@ -634,6 +769,10 @@ def end_of_session(
 ) -> None:
     """After a chat: the idle timer destroys without asking; otherwise ask (or keep)."""
     if reason == "idle" and not keep:
+        if config.load().deploy.idle_action == "pause" and pause.pausable(dep) is None:
+            console.print("[dim]Idle timeout (`deploy.idle_timeout_minutes`): pausing.[/]")
+            pause.pause_deployment(console, client, dep)
+            return
         destroy_deployment(client, dep)
         console.print(
             f"[green]Destroyed {dep.name}[/] after the idle timeout "
@@ -647,16 +786,25 @@ def offer_destroy(
     console: Console, client: VastClient, dep: db.Deployment, prompter: Prompter, *, keep: bool
 ) -> None:
     """The end-of-session question; its default comes from ``deploy.destroy_on_exit``."""
+    action = "keep"
     if not keep:
         settings = config.load()
+        choices = [("Destroy it: billing stops", "destroy")]
+        if pause.pausable(dep) is None:
+            choices.append((f"Pause it: {pause.disk_note(dep)}; resume in about a minute", "pause"))
+        choices.append((f"Keep it running (${dep.dph or 0:.3f}/hr)", "keep"))
         try:
-            keep = not prompter.confirm(
-                f"Destroy {dep.name} now? (${dep.dph or 0:.3f}/hr while it runs)",
-                default=settings.deploy.destroy_on_exit,
+            action = prompter.select(
+                f"Done with {dep.name}?",
+                choices,
+                default="destroy" if settings.deploy.destroy_on_exit else "keep",
             )
         except (Aborted, KeyboardInterrupt):
-            keep = True
-    if keep:
+            action = "keep"
+    if action == "pause":
+        pause.pause_deployment(console, client, dep)
+        return
+    if action == "keep":
         console.print(
             f"[yellow]{dep.name} keeps running and billing.[/] Chat again: summon chat {dep.name}"
             f"   Destroy: summon destroy {dep.name}"
@@ -701,6 +849,13 @@ def run_deploy(
     console.rule("Step 2/4  Engine")
     engine = choose_engine(console, prompter, details, opts, variant)
     context = choose_context(prompter, details, opts)
+    problem = registry.multi_gpu_problem(engine, details, opts.num_gpus)
+    if problem:
+        counts = registry.gpu_counts(engine, details)
+        raise SummonError(
+            f"{engine.label} cannot split {details.repo_id} across {opts.num_gpus} GPUs: {problem}",
+            hint=f"Use --gpus {' or '.join(map(str, counts))}." if counts else None,
+        )
     plan = make_plan(details, engine, context, opts.num_gpus, variant)
     console.print(
         f"Needs >= [bold]{plan.vram_per_gpu:.1f} GB[/] VRAM per GPU and "
@@ -708,7 +863,7 @@ def run_deploy(
     )
 
     console.rule("Step 3/4  GPU")
-    offer = choose_offer(console, prompter, client, plan, opts, max_dph, [])
+    plan, offer = choose_gpus_and_offer(console, prompter, client, plan, opts, max_dph)
 
     console.rule("Step 4/4  Confirm")
     if not confirm_cost(console, prompter, client, plan, offer, opts):

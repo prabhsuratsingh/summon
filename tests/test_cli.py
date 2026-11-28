@@ -20,10 +20,10 @@ def test_help_lists_commands() -> None:
         assert command in result.output
 
 
-def test_no_args_shows_banner() -> None:
-    result = runner.invoke(app, [])
+def test_no_args_outside_a_terminal_points_to_help() -> None:
+    result = runner.invoke(app, [])  # CliRunner is not a terminal: no menu to answer
     assert result.exit_code == 0
-    assert "summon" in result.output
+    assert "summon" in result.output and "summon --help" in result.output
 
 
 def test_config_set_show_get() -> None:

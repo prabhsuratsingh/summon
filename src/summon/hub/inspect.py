@@ -104,6 +104,7 @@ def parse_arch(cfg: dict[str, Any]) -> ArchConfig | None:
         head_dim=int(head_dim),
         max_context=int(max_ctx) if max_ctx else None,
         architecture=archs[0],
+        num_heads=int(heads),
     )
 
 
