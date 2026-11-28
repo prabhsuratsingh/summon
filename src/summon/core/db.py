@@ -1,6 +1,6 @@
 """Local SQLite database (``<data dir>/summon.db``).
 
-Deployments (Phase 4), conversations and messages (Phase 5); the cost ledger joins in Phase 6.
+Deployments (Phase 4, final cost added in Phase 6), conversations and messages (Phase 5).
 Schema changes are numbered migrations tracked with ``PRAGMA user_version``.
 """
 
@@ -66,6 +66,9 @@ _MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX messages_conversation ON messages(conversation_id, id);
     """,
+    """
+    ALTER TABLE deployments ADD COLUMN cost_usd REAL;
+    """,
 )
 
 
@@ -95,6 +98,7 @@ class Deployment:
     ready_at: str | None = None
     destroyed_at: str | None = None
     last_activity_at: str | None = None
+    cost_usd: float | None = None  # final estimate, recorded when destroyed
     id: int | None = None
 
     @property

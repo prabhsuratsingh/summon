@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -218,3 +219,37 @@ class Tunnel:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+class Heartbeat:
+    """Run ``command`` on the instance every ``every_s`` seconds in a background thread
+    (keeps the on-instance watchdog from treating an open tunnel as abandoned)."""
+
+    def __init__(
+        self,
+        target: SshTarget,
+        command: str,
+        every_s: float = 300.0,
+        ssh_run: Callable[..., Any] = run,
+    ) -> None:
+        self.target = target
+        self.command = command
+        self.every_s = every_s
+        self.ssh_run = ssh_run
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _loop(self) -> None:
+        while True:
+            with contextlib.suppress(Exception):
+                self.ssh_run(self.target, self.command, timeout=20)
+            if self._stop.wait(self.every_s):
+                return
+
+    def __enter__(self) -> "Heartbeat":
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()

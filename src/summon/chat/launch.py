@@ -11,7 +11,7 @@ from summon.core import config, db
 from summon.deploy import remote
 from summon.deploy.remote import SshTarget, Tunnel
 from summon.engines import registry
-from summon.engines.base import LOG_FILE
+from summon.engines.base import HEARTBEAT_COMMAND, LOG_FILE
 from summon.providers.vast.client import VastClient
 
 
@@ -26,7 +26,8 @@ def run_chat(
     started_at: float | None,
     math: MathMode | None = None,
     load_id: int | None = None,
-) -> None:
+) -> str | None:
+    """Run the REPL. Returns why it ended: "idle" (idle timer) or None (the user left)."""
     settings = config.load()
     engine = registry.get(dep.engine)
     openai_client = OpenAI(
@@ -54,6 +55,9 @@ def run_chat(
         tunnel.close()
         tunnel.open()
 
+    def heartbeat() -> None:
+        remote.run(target, HEARTBEAT_COMMAND, timeout=20)
+
     ctx = ChatContext(
         engine=engine.label,
         gpu=dep.gpu_name or "",
@@ -62,6 +66,8 @@ def run_chat(
         balance=lambda: client.current_user().available_credit,
         logs=logs,
         reconnect=reconnect,
+        heartbeat=heartbeat if settings.deploy.orphan_timeout_minutes else None,
+        idle_timeout_s=settings.deploy.idle_timeout_minutes * 60,
     )
 
     def touch() -> None:
@@ -82,3 +88,4 @@ def run_chat(
         app.run()
     finally:
         openai_client.close()
+    return app.exit_reason

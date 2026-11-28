@@ -54,6 +54,13 @@ class ChatContext:
     balance: Callable[[], float | None] | None = None
     logs: Callable[[int], str] | None = None
     reconnect: Callable[[], None] | None = None  # reopen the tunnel
+    heartbeat: Callable[[], None] | None = None  # tell the on-instance watchdog we are here
+    idle_timeout_s: float = 0  # destroy after this long without input (0 = never)
+
+
+IDLE_WARNING_S = 120  # show the countdown this long before an idle shutdown
+BALANCE_EVERY_S = 60
+HEARTBEAT_EVERY_S = 300
 
 
 def _tokens(n: int) -> str:
@@ -69,15 +76,23 @@ class ChatApp:
         *,
         math: MathMode = "unicode",
         on_turn: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.console = console
         self.session = session
         self.ctx = ctx or ChatContext()
         self.math: MathMode = math
         self.on_turn = on_turn
+        self.clock = clock
         self._balance: float | None = None
         self._balance_at = 0.0
+        self._heartbeat_at = 0.0
         self._stop = threading.Event()
+        self.last_activity = clock()
+        self.busy = False
+        self.idle_warning = ""
+        self.exit_reason: str | None = None  # "idle" when the idle timer ended the chat
+        self._pt_app: object = None
 
     # ----------------------------------------------------------------------- status
 
@@ -93,9 +108,48 @@ class ChatApp:
             self._balance = self.ctx.balance()
         self._balance_at = time.monotonic()
 
-    def _balance_loop(self) -> None:
-        while not self._stop.wait(60):
+    def _send_heartbeat(self) -> None:
+        if self.ctx.heartbeat is None:
+            return
+        with contextlib.suppress(Exception):  # best effort; the watchdog has a long timeout
+            self.ctx.heartbeat()
+        self._heartbeat_at = self.clock()
+
+    def tick(self) -> None:
+        """Background housekeeping, called every few seconds: idle timer, balance, heartbeat."""
+        now = self.clock()
+        if now - self._balance_at >= BALANCE_EVERY_S:
             self._refresh_balance()
+        if now - self._heartbeat_at >= HEARTBEAT_EVERY_S:
+            self._send_heartbeat()
+        timeout = self.ctx.idle_timeout_s
+        if not timeout or self.busy:
+            self.idle_warning = ""
+            return
+        idle = now - self.last_activity
+        if idle >= timeout:
+            self.stop("idle")
+        elif idle >= timeout - IDLE_WARNING_S:
+            left = int(timeout - idle)
+            self.idle_warning = (
+                f"idle: instance will be destroyed in {left // 60}:{left % 60:02d} "
+                "unless you type something"
+            )
+        else:
+            self.idle_warning = ""
+
+    def _background(self) -> None:
+        while not self._stop.wait(5):
+            self.tick()
+
+    def stop(self, reason: str) -> None:
+        """End the REPL from another thread (idle timer)."""
+        self.exit_reason = reason
+        app = self._pt_app
+        if app is not None and getattr(app, "is_running", False):
+            loop = app.loop  # type: ignore[attr-defined]
+            if loop is not None:
+                loop.call_soon_threadsafe(lambda: app.exit(exception=EOFError()))  # type: ignore[attr-defined]
 
     def toolbar(self) -> str:
         parts = [self.session.model.rsplit("/", 1)[-1]]
@@ -113,6 +167,8 @@ class ChatApp:
             parts.append(f"session ${cost:.2f}")
         if self._balance is not None:
             parts.append(f"balance ${self._balance:.2f}")
+        if self.idle_warning:
+            parts.append(f"⚠ {self.idle_warning}")
         return " " + " · ".join(parts) + " "
 
     # ----------------------------------------------------------------------- turns
@@ -121,6 +177,14 @@ class ChatApp:
         return self._run_turn(lambda on_event: self.session.send(text, on_event))
 
     def _run_turn(self, call: Callable[..., TurnStats]) -> TurnStats | None:
+        self.busy = True
+        try:
+            return self._turn(call)
+        finally:
+            self.busy = False
+            self.last_activity = self.clock()
+
+    def _turn(self, call: Callable[..., TurnStats]) -> TurnStats | None:
         think = {"chars": 0, "start": 0.0, "done": False}
         view = StreamView(self.console, self.math)
 
@@ -163,6 +227,7 @@ class ChatApp:
         self._report(stats)
         if self.on_turn:
             self.on_turn()
+        self._send_heartbeat()
         return stats
 
     def _report(self, stats: TurnStats) -> None:
@@ -194,6 +259,8 @@ class ChatApp:
 
     def handle(self, line: str) -> bool:
         """Process one input line. Returns False when the user wants to leave."""
+        self.last_activity = self.clock()
+        self.idle_warning = ""
         text = line.strip()
         if not text:
             return True
@@ -393,7 +460,9 @@ class ChatApp:
     def run(self, read_line: Callable[[], str] | None = None) -> None:
         """The REPL. ``read_line`` replaces the prompt (tests); it raises EOFError to stop."""
         self._refresh_balance()
-        threading.Thread(target=self._balance_loop, daemon=True).start()
+        self._send_heartbeat()
+        self.last_activity = self.clock()
+        threading.Thread(target=self._background, daemon=True).start()
         reader = read_line or self._prompt_reader()
         self.console.print(
             f"[bold]Chatting with {escape(self.session.model)}[/]  "
@@ -407,10 +476,13 @@ class ChatApp:
                     continue
                 except EOFError:
                     break
-                if not self.handle(line):
+                if self.exit_reason or not self.handle(line):
                     break
         finally:
             self._stop.set()
+        if self.exit_reason == "idle":
+            minutes = self.ctx.idle_timeout_s / 60
+            self.console.print(f"\n[yellow]No input for {minutes:.0f} minutes.[/]")
 
     def _prompt_reader(
         self, pt_input: object = None, pt_output: object = None
@@ -451,7 +523,11 @@ class ChatApp:
             output=pt_output,  # type: ignore[arg-type]
         )
 
+        self._pt_app = prompt.app
+
         def read() -> str:
+            if self.exit_reason:
+                raise EOFError
             text = prompt.prompt("> ")
             stripped = text.strip()
             if stripped.startswith('"""'):

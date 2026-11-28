@@ -100,7 +100,12 @@ class VllmEngine:
         secrets = {"SERVER_API_KEY": spec.api_key}
         if spec.hf_token:
             secrets["HF_TOKEN"] = spec.hf_token
-        return render_onstart(command, secrets, env={"HF_HUB_DISABLE_TELEMETRY": "1"})
+        return render_onstart(
+            command,
+            secrets,
+            env={"HF_HUB_DISABLE_TELEMETRY": "1"},
+            orphan_minutes=spec.orphan_minutes,
+        )
 
     def phase_from_log(self, line: str) -> Phase | None:
         for pattern, phase in _PHASES:

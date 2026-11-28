@@ -76,13 +76,16 @@ def chat(
                     f"{dep.name} is not answering", hint=f"Check: summon logs {dep.name}"
                 )
             db.update(dep, local_port=tunnel.local_port)
-            run_chat(
+            reason = run_chat(
                 console, client, dep, tunnel, target, api_key,
                 started_at=inst.start_date, math=math, load_id=load,  # type: ignore[arg-type]
             )  # fmt: skip
+        except BaseException:
+            deploy_wizard.still_billing_reminder(console, dep)
+            raise
         finally:
             tunnel.close()
-        deploy_wizard.offer_destroy(console, client, dep, prompter, keep=keep)
+        deploy_wizard.end_of_session(console, client, dep, prompter, keep=keep, reason=reason)
 
 
 # --------------------------------------------------------------------------- history

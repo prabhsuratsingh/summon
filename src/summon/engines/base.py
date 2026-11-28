@@ -25,6 +25,11 @@ REMOTE_DIR = "/workspace/summon"
 LOG_FILE = f"{REMOTE_DIR}/engine.log"
 EXIT_FILE = f"{REMOTE_DIR}/exit_code"
 RUN_FILE = f"{REMOTE_DIR}/run.sh"
+HEARTBEAT_FILE = f"{REMOTE_DIR}/heartbeat"
+WATCHDOG_FILE = f"{REMOTE_DIR}/watchdog.sh"
+WATCHDOG_STATUS = f"{REMOTE_DIR}/watchdog.status"
+WATCHDOG_LOG = f"{REMOTE_DIR}/watchdog.log"
+HEARTBEAT_COMMAND = f"touch {HEARTBEAT_FILE}"
 
 ONSTART_LIMIT = 4000  # Vast rejects longer onstart scripts
 
@@ -61,6 +66,7 @@ class DeploySpec:
     api_key: str  # required by the engine on every request
     hf_token: str | None = None  # only for gated models: the host can read it
     model_file: str | None = None  # GGUF engines: the file (first shard) to load
+    orphan_minutes: int = 0  # instance destroys itself after this long without contact
 
 
 @dataclass(frozen=True)
@@ -137,7 +143,48 @@ class Engine(Protocol):
     def failure_from_log(self, text: str) -> Failure | None: ...
 
 
-def render_onstart(command: Sequence[str], secrets: dict[str, str], env: dict[str, str]) -> str:
+def watchdog_script(orphan_minutes: int) -> str:
+    """Safety net if the laptop disappears: destroy the instance after ``orphan_minutes``
+    without a heartbeat (summon touches the heartbeat file over SSH while it is connected).
+
+    Uses Vast's per-instance key (``CONTAINER_API_KEY``/``CONTAINER_ID``, set by Vast in
+    every container) - never the user's account key. If the key is missing the watchdog
+    reports "no-key" and the CLI warns at deploy time.
+    """
+    url = "https://console.vast.ai/api/v0/instances/"
+    return "\n".join(
+        [
+            "#!/bin/bash",
+            # onstart may not see Vast's container variables; PID 1 always has them
+            'if [ -z "$CONTAINER_API_KEY" ]; then',
+            r"  export $(tr '\0' '\n' < /proc/1/environ | grep -E '^CONTAINER_(API_KEY|ID)=')",
+            "fi",
+            f"touch {HEARTBEAT_FILE}",
+            'if [ -z "$CONTAINER_API_KEY" ] || [ -z "$CONTAINER_ID" ]; then',
+            f"  echo no-key > {WATCHDOG_STATUS}; exit 0",
+            "fi",
+            f"echo armed {orphan_minutes} > {WATCHDOG_STATUS}",
+            "while sleep 60; do",
+            f"  age=$(( $(date +%s) - $(stat -c %Y {HEARTBEAT_FILE}) ))",
+            f"  if [ $age -gt {orphan_minutes * 60} ]; then",
+            f'    echo "$(date -u) no contact for ${{age}}s: destroying" >> {WATCHDOG_LOG}',
+            "    python3 -c 'import os,urllib.request as u;"
+            f'r=u.Request("{url}"+os.environ["CONTAINER_ID"]+"/",method="DELETE",'
+            'headers={"Authorization":"Bearer "+os.environ["CONTAINER_API_KEY"]});'
+            f"print(u.urlopen(r,timeout=30).status)' >> {WATCHDOG_LOG} 2>&1",
+            "    sleep 300",
+            "  fi",
+            "done",
+        ]
+    )
+
+
+def render_onstart(
+    command: Sequence[str],
+    secrets: dict[str, str],
+    env: dict[str, str],
+    orphan_minutes: int = 0,
+) -> str:
     """The onstart script for ``command`` (a literal argv; ``$VAR`` words stay unquoted).
 
     Secrets are written into run.sh (mode 700), not passed as Docker env: Vast does not
@@ -169,9 +216,18 @@ def render_onstart(command: Sequence[str], secrets: dict[str, str], env: dict[st
             "SUMMON_EOF",
             f"chmod 700 {RUN_FILE}",
             f"nohup bash {RUN_FILE} > {LOG_FILE} 2>&1 &",
-            "",
         ]
     )
+    if orphan_minutes > 0:
+        script += "\n" + "\n".join(
+            [
+                f"cat > {WATCHDOG_FILE} <<'SUMMON_EOF'",
+                watchdog_script(orphan_minutes),
+                "SUMMON_EOF",
+                f"nohup bash {WATCHDOG_FILE} > /dev/null 2>&1 &",
+            ]
+        )
+    script += "\n"
     if len(script) > ONSTART_LIMIT:
         raise ValueError(f"onstart script is {len(script)} bytes; Vast allows {ONSTART_LIMIT}")
     return script

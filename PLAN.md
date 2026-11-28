@@ -314,7 +314,8 @@ Optional (later): direct public port with engine `--api-key` (not allowed for Ol
 **Decided in Phase 5:**
 
 - Streaming renders block by block: a reply is split at blank lines outside code fences and `$$…$$`; finished blocks are printed for good (math converted then, since a finished block holds complete LaTeX) and only the unfinished block lives in a small `rich.live` region. Long replies scroll normally instead of fighting the terminal height. This replaces "convert on completion" from 4.9.
-- Math conversion: flatlatex with `allow_zw=False` (keeps `(n(n+1))/2` readable instead of tiny glyphs) and `keep_spaces=True`, plus ~60 aliases models commonly use (`\le`, `\dfrac`, `	ext{}`, `\left/ight`, `\implies`, function names...). Any command left unconverted means the segment is shown as raw LaTeX; pylatexenc is only a fallback for flatlatex crashes, because it silently drops unknown commands.
+- Math conversion: flatlatex with `allow_zw=False` (keeps `(n(n+1))/2` readable instead of tiny glyphs) and `keep_spaces=True`, plus ~60 aliases models commonly use (`\le`, `\dfrac`, `	ext{}`, `\left/
+ight`, `\implies`, function names...). Any command left unconverted means the segment is shown as raw LaTeX; pylatexenc is only a fallback for flatlatex crashes, because it silently drops unknown commands.
 - Thinking models: a leading `<think>…</think>` block or a `reasoning_content` delta is shown as "Thinking… (N tokens)" then "(thought for N s)", and not sent back in later turns.
 - Context: `max_tokens` per request shrinks to the room left; a message that cannot fit is refused before sending (`/compact` or `/new`); a warning appears when the next reply might not fit.
 - Ctrl+C during a reply closes the stream and keeps the partial reply. A lost connection reopens the tunnel and retries once.
@@ -328,6 +329,15 @@ Optional (later): direct public port with engine `--api-key` (not allowed for Ol
 - Burn rate: sum of `dph` of all running summon instances → "≈ N hours of credit left".
 - Guards: confirm screen shows cost; configurable `budget.max_dph` and `budget.min_balance` (refuse/warn); warn at balance < $X.
 - Idle auto-destroy: while the CLI is running, a background task destroys after `idle_timeout` (default 30 min). Also set an on-instance watchdog in the onstart script (self-shutdown via Vast API after N hours) as a safety net if the laptop disconnects — optional, Phase 6.
+
+**Decided in Phase 6:**
+
+- `summon credits`: balance, burn rate of *every* instance on the account (instances summon did not create drain the same balance, so they count, but are labelled and never touched), hours left, and the recorded spend of finished deployments.
+- Budget guards: offers above `budget.max_dph` are refused; a deploy is refused when the balance would last less than `budget.min_hours` (default 15 min) at the offer's price; a warning below `budget.min_balance`.
+- Final cost: `destroy_deployment` reads the instance's uptime × $/hr just before destroying and stores `cost_usd` (retries on one deployment add up). `summon ls --all` shows it.
+- Idle auto-destroy (local): the chat tracks the last input; inside the last 2 minutes the status bar shows a countdown, then the prompt is closed from the background thread (`app.exit` via `call_soon_threadsafe`) and the instance is destroyed without asking. Paused while a reply is generating; `deploy.idle_timeout_minutes = 0` disables it. No background prints, so the prompt never gets garbled.
+- Safety net (on the instance): the onstart script starts `watchdog.sh`, which destroys the instance after `deploy.orphan_timeout_minutes` (default 120) without a heartbeat. summon touches `/workspace/summon/heartbeat` over SSH while deploying, every 5 minutes during chat and `summon tunnel`, and after each reply. The watchdog uses Vast's per-instance `CONTAINER_API_KEY`/`CONTAINER_ID` (read from `/proc/1/environ` if onstart lacks them), never the user's account key. It writes `armed N` or `no-key` to `watchdog.status`; the CLI warns after deploy if it is not armed.
+- Ctrl+C while Vast is still creating the instance: the instance is found by its unique label and destroyed. Any crash during chat prints a "still running and billing" reminder. `summon deploy` starts with a banner if summon instances are already billing.
 
 ### 4.8 Reconcile & safety
 

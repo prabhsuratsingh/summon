@@ -3,7 +3,7 @@
 Summon open LLMs from Hugging Face onto rented Vast.ai GPUs, served by vLLM, SGLang, Ollama or
 llama.cpp, and chat with them from your terminal.
 
-> Status: early development. Working so far: `summon init` (credentials), `summon config`, `summon models search|info|pick`, `summon gpus search`, `summon vast instances|rent|destroy|logs`, `summon deploy` (vLLM), `summon ls|destroy|tunnel|logs`, `summon chat` (streaming REPL with Unicode math), `summon history`. See [PLAN.md](PLAN.md) for the roadmap.
+> Status: early development. Working so far: `summon init` (credentials), `summon config`, `summon models search|info|pick`, `summon gpus search`, `summon vast instances|rent|destroy|logs`, `summon deploy` (vLLM), `summon ls|destroy|tunnel|logs`, `summon chat` (streaming REPL with Unicode math), `summon history`, `summon credits`, idle auto-destroy and an on-instance safety net. See [PLAN.md](PLAN.md) for the roadmap.
 
 ## Install
 

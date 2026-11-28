@@ -1,7 +1,4 @@
-"""Command-line entry point.
-
-Commands not built yet name the phase that implements them (see PLAN.md, section 5).
-"""
+"""Command-line entry point."""
 
 from typing import Annotated
 
@@ -11,6 +8,7 @@ from rich.table import Table
 
 from summon import __version__
 from summon.commands import chat as chat_commands
+from summon.commands import credits as credits_commands
 from summon.commands import deploy as deploy_commands
 from summon.commands import vast as vast_commands
 from summon.core import config, paths
@@ -34,11 +32,7 @@ app.add_typer(vast_commands.gpus_app, name="gpus")
 app.add_typer(vast_commands.vast_app, name="vast")
 deploy_commands.register(app)
 chat_commands.register(app)
-
-
-def _not_yet(phase: int) -> None:
-    console.print(f"[yellow]Not implemented yet[/] (planned for Phase {phase}, see PLAN.md).")
-    raise typer.Exit(code=1)
+credits_commands.register(app)
 
 
 def _version_callback(value: bool) -> None:
@@ -191,12 +185,3 @@ def models_pick() -> None:
     selection = model_picker.pick_model(console, QuestionaryPrompter())
     suffix = f" ({selection.variant.label})" if selection.variant else ""
     console.print(f"[green]Selected[/] {selection.repo_id}{suffix}")
-
-
-# --------------------------------------------------------------------------- later phases
-
-
-@app.command()
-def credits() -> None:
-    """Show Vast.ai balance, burn rate and hours left."""
-    _not_yet(6)

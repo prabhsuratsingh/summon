@@ -21,7 +21,16 @@ from summon.core import db
 from summon.core.errors import ServiceError, SummonError
 from summon.deploy import health, remote
 from summon.deploy.remote import SshTarget, Tunnel
-from summon.engines.base import EXIT_FILE, LOG_FILE, PHASES, DeploySpec, Engine, Phase
+from summon.engines.base import (
+    EXIT_FILE,
+    HEARTBEAT_COMMAND,
+    LOG_FILE,
+    PHASES,
+    WATCHDOG_STATUS,
+    DeploySpec,
+    Engine,
+    Phase,
+)
 from summon.providers.vast.client import InstanceFailedError, VastClient
 from summon.providers.vast.models import Instance, Offer
 
@@ -30,6 +39,7 @@ ProgressFn = Callable[[Phase, str], None]
 _EXIT_MARK = "__SUMMON_EXIT__="
 _LOG_MARK = "__SUMMON_LOG__"
 STATUS_COMMAND = (
+    f"{HEARTBEAT_COMMAND} 2>/dev/null; "  # keeps the on-instance watchdog quiet while we wait
     f"tail -n 80 {LOG_FILE} 2>/dev/null; "
     f"[ -f {LOG_FILE} ] && echo {_LOG_MARK}; "
     f'echo "{_EXIT_MARK}$(cat {EXIT_FILE} 2>/dev/null)"'
@@ -87,6 +97,14 @@ def parse_status(stdout: str) -> EngineStatus:
             # tqdm redraws with \r; keep only the latest state of the bar
             lines.append(raw.rsplit("\r", 1)[-1])
     return EngineStatus("\n".join(lines), log_exists, exit_code)
+
+
+def watchdog_status(target: SshTarget, ssh_run: Callable[..., object] = remote.run) -> str:
+    """ "armed <minutes>", "no-key", or "" if unknown (disabled, or not started yet)."""
+    result = ssh_run(target, f"cat {WATCHDOG_STATUS} 2>/dev/null", timeout=20)
+    if getattr(result, "returncode", 1) != 0:
+        return ""
+    return str(getattr(result, "stdout", "")).strip()
 
 
 def new_name(repo_id: str) -> str:

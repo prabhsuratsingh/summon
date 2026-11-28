@@ -10,7 +10,7 @@ from summon.core.errors import SummonError
 from summon.deploy import health, remote
 from summon.deploy.remote import SshTarget, Tunnel
 from summon.engines import registry
-from summon.engines.base import LOG_FILE
+from summon.engines.base import HEARTBEAT_COMMAND, LOG_FILE
 from summon.providers.vast.client import LABEL_PREFIX, VastClient
 from summon.providers.vast.models import Instance
 from summon.providers.vast.session import client_from_secrets
@@ -84,7 +84,13 @@ def reconcile(
         if dep.instance_id is not None:
             known.add(dep.instance_id)
         if dep.is_active and inst is None and dep.instance_id is not None:
-            db.update(dep, status=db.DESTROYED, destroyed_at=db.now(), error="gone from Vast.ai")
+            db.update(
+                dep,
+                status=db.DESTROYED,
+                destroyed_at=db.now(),
+                error="gone from Vast.ai",
+                cost_usd=(dep.cost_usd or 0.0) + deploy_wizard.vanished_cost(dep),
+            )
             secrets.delete_deployment_key(dep.name)
         rows.append((dep, inst))
     orphans = [i for i in live.values() if i.id not in known]
@@ -195,7 +201,8 @@ def tunnel(
                 f"[yellow]The engine is not answering yet.[/] Check: summon logs {dep.name}"
             )
         try:
-            console.input("Tunnel open. Press [bold]Enter[/] to close it... ")
+            with remote.Heartbeat(target, HEARTBEAT_COMMAND):
+                console.input("Tunnel open. Press [bold]Enter[/] to close it... ")
         except (KeyboardInterrupt, EOFError):
             console.print()
     console.print(f"[dim]Tunnel closed. {dep.name} is still running: summon destroy {dep.name}[/]")

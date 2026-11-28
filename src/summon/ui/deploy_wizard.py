@@ -9,6 +9,7 @@ import math
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from rich.console import Console
@@ -16,11 +17,18 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.text import Text
 
-from summon import sizing
+from summon import billing, sizing
 from summon.core import config, db, secrets
 from summon.core.errors import SummonError
 from summon.deploy import health
-from summon.deploy.orchestrator import DeployError, Orchestrator, Running, new_api_key, new_name
+from summon.deploy.orchestrator import (
+    DeployError,
+    Orchestrator,
+    Running,
+    new_api_key,
+    new_name,
+    watchdog_status,
+)
 from summon.engines import registry
 from summon.engines.base import DeploySpec, Engine, Phase
 from summon.hub import client as hub_client
@@ -236,6 +244,18 @@ def confirm_cost(
             expand=False,
         )
     )
+    if credit is not None and offer.dph_total * settings.budget.min_hours > credit:
+        raise SummonError(
+            f"Balance ${credit:.2f} would last under {settings.budget.min_hours * 60:.0f} minutes "
+            f"at ${offer.dph_total:.3f}/hr",
+            hint="Add credit at https://cloud.vast.ai/billing/ or lower `budget.min_hours`.",
+        )
+    orphan = settings.deploy.orphan_timeout_minutes
+    if orphan:
+        console.print(
+            f"[dim]Safety net: the instance destroys itself after {orphan} min without contact "
+            "from summon (`deploy.orphan_timeout_minutes`).[/]"
+        )
     if credit is not None and credit < settings.budget.min_balance:
         console.print(
             f"[yellow]Low balance:[/] ${credit:.2f} is under your "
@@ -252,16 +272,49 @@ def confirm_cost(
 def destroy_deployment(
     client: VastClient, dep: db.Deployment, *, failed: str | None = None
 ) -> bool:
-    """Destroy the instance this deployment created (if any) and record it."""
-    gone = client.destroy_instance(dep.instance_id) if dep.instance_id is not None else False
+    """Destroy the instance this deployment created (if any) and record it with its cost."""
+    cost = dep.cost_usd
+    gone = False
+    if dep.instance_id is not None:
+        inst = client.get_instance(dep.instance_id)
+        if inst is not None:
+            cost = (cost or 0.0) + inst.cost_so_far  # retries add up on one deployment
+        else:
+            cost = (cost or 0.0) + vanished_cost(dep)
+        gone = client.destroy_instance(dep.instance_id)
     db.update(
         dep,
         status=db.FAILED if failed else db.DESTROYED,
         error=failed,
         destroyed_at=db.now(),
+        cost_usd=cost,
     )
     secrets.delete_deployment_key(dep.name)
     return gone
+
+
+def vanished_cost(dep: db.Deployment) -> float:
+    """Cost estimate for an instance that is already gone (e.g. the safety net destroyed it):
+    $/hr from creation until the last contact plus the orphan timeout, capped at now."""
+    if not dep.dph:
+        return 0.0
+    start = datetime.fromisoformat(dep.created_at)
+    last = datetime.fromisoformat(dep.last_activity_at or dep.ready_at or dep.created_at)
+    end = min(
+        datetime.now(tz=UTC),
+        last + timedelta(minutes=config.load().deploy.orphan_timeout_minutes + 1),
+    )
+    return max(0.0, (end - start).total_seconds() / 3600 * dep.dph)
+
+
+def adopt_by_label(client: VastClient, dep: db.Deployment) -> None:
+    """Find an instance created for ``dep`` whose id we never received (interrupted create)."""
+    try:
+        matches = [i for i in client.list_instances(dep.label) if i.label == dep.label]
+    except SummonError:
+        return
+    if matches:
+        db.update(dep, instance_id=matches[0].id)
 
 
 def _show_failure(console: Console, exc: DeployError) -> None:
@@ -329,6 +382,7 @@ def deploy(
         api_key=api_key,
         # The host can read anything we send, so the token only goes along when needed.
         hf_token=hub_client.token() if plan.details.gated else None,
+        orphan_minutes=settings.deploy.orphan_timeout_minutes,
     )
     if spec.hf_token:
         console.print("[dim]Gated model: your HF token is sent to the instance to download it.[/]")
@@ -381,6 +435,8 @@ def deploy(
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted.[/]")
             if dep.instance_id is None:
+                adopt_by_label(client, dep)  # Ctrl+C may land while Vast is creating it
+            if dep.instance_id is None:
                 db.update(dep, status=db.FAILED, error="interrupted")
                 return None
             if opts.yes or prompter.confirm(
@@ -424,6 +480,8 @@ def finish(
     """READY: chat (interactive) or a quick test message (``--yes``), then the destroy question."""
     dep, tunnel = running.deployment, running.tunnel
     api_key = secrets.get_deployment_key(dep.name) or ""
+    reason: str | None = None
+    _check_watchdog(console, running)
     try:
         if opts.yes:
             if smoke:
@@ -437,17 +495,33 @@ def finish(
                 f"[dim]Endpoint for other tools: {tunnel.base_url}/v1 "
                 f"(`summon tunnel {dep.name}` shows the key)[/]"
             )
-            run_chat(
+            reason = run_chat(
                 console, client, dep, tunnel, running.target, api_key,
                 started_at=inst.start_date if inst else None,
             )  # fmt: skip
+    except BaseException:
+        still_billing_reminder(console, dep)
+        raise
     finally:
         tunnel.close()
     if opts.yes and not opts.keep:
         destroy_deployment(client, dep)
         console.print(f"[green]Destroyed {dep.name}.[/] Billing stopped.")
         return
-    offer_destroy(console, client, dep, prompter, keep=opts.keep)
+    end_of_session(console, client, dep, prompter, keep=opts.keep, reason=reason)
+
+
+def _check_watchdog(console: Console, running: Running) -> None:
+    if not config.load().deploy.orphan_timeout_minutes:
+        return
+    status = watchdog_status(running.target)
+    if status.startswith("armed"):
+        return
+    reason = "Vast gave the instance no API key" if status == "no-key" else "it did not start"
+    console.print(
+        f"[yellow]Safety net inactive:[/] {reason}. If this computer loses contact, the "
+        f"instance keeps billing until you run `summon destroy {running.deployment.name}`."
+    )
 
 
 def _smoke(
@@ -467,6 +541,34 @@ def _smoke(
     speed = f", {result.tokens_per_second:.0f} tok/s" if result.tokens_per_second else ""
     console.print(f"[green]Model says:[/] {result.reply}")
     console.print(f"[dim]({result.seconds:.1f} s{speed})[/]")
+
+
+def still_billing_reminder(console: Console, dep: db.Deployment) -> None:
+    """Printed whenever summon exits abnormally with an instance it started still running."""
+    console.print(
+        f"\n[yellow]{dep.name} is still running and billing (${dep.dph or 0:.3f}/hr).[/] "
+        f"summon chat {dep.name} · summon destroy {dep.name}"
+    )
+
+
+def end_of_session(
+    console: Console,
+    client: VastClient,
+    dep: db.Deployment,
+    prompter: Prompter,
+    *,
+    keep: bool,
+    reason: str | None,
+) -> None:
+    """After a chat: the idle timer destroys without asking; otherwise ask (or keep)."""
+    if reason == "idle" and not keep:
+        destroy_deployment(client, dep)
+        console.print(
+            f"[green]Destroyed {dep.name}[/] after the idle timeout "
+            "(`deploy.idle_timeout_minutes`). Billing stopped."
+        )
+        return
+    offer_destroy(console, client, dep, prompter, keep=keep)
 
 
 def offer_destroy(
@@ -509,6 +611,7 @@ def run_deploy(
     if settings.ssh.key_path is None:
         raise SummonError("No SSH key configured", hint="Run `summon init` first.")
     max_dph = opts.max_price if opts.max_price is not None else settings.budget.max_dph
+    billing.running_banner(console, client)
 
     console.rule("Step 1/4  Model")
     if opts.model:

@@ -309,6 +309,8 @@ def deployments_table(rows: list[tuple[Deployment, Instance | None]]) -> Table:
             f"[{color}]{status}[/]",
             f"${dep.dph:.3f}" if dep.dph else "-",
             f"{inst.uptime_hours:.1f} h" if live and inst else "-",
-            f"${inst.cost_so_far:.2f}" if live and inst else "-",
+            f"${inst.cost_so_far:.2f}"
+            if live and inst
+            else (f"${dep.cost_usd:.2f}" if dep.cost_usd is not None else "-"),
         )
     return table

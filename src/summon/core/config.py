@@ -34,11 +34,19 @@ class SshSettings(BaseModel):
 class BudgetSettings(BaseModel):
     max_dph: float = Field(default=2.0, ge=0, description="Refuse offers above this $/hour.")
     min_balance: float = Field(default=1.0, ge=0, description="Warn below this credit balance.")
+    min_hours: float = Field(
+        default=0.25, ge=0, description="Refuse to deploy if credit lasts less than this (hours)."
+    )
 
 
 class DeploySettings(BaseModel):
     idle_timeout_minutes: int = Field(
         default=30, ge=0, description="Destroy after this many idle minutes (0 = never)."
+    )
+    orphan_timeout_minutes: int = Field(
+        default=120,
+        ge=0,
+        description="Instance destroys itself after this long without contact (0 = never).",
     )
     destroy_on_exit: bool = Field(
         default=True, description="Offer to destroy the instance when chat ends."
