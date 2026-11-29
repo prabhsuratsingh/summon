@@ -50,7 +50,8 @@ def search_table(results: list[ModelSummary]) -> Table:
         title="Hugging Face models",
         caption=(
             f"VRAM: rough estimate at {APPROX_CONTEXT // 1024}k context, smallest fitting GPU "
-            "in brackets. GGUF assumes Q4_K_M. Run `summon models info <repo>` for exact numbers."
+            "in brackets. GGUF assumes Q4_K_M. Run `summon models info <repo>` for exact numbers. "
+            "base? = no sign of chat tuning in the name; it may not follow instructions."
         ),
         header_style="bold",
         caption_justify="left",
@@ -66,7 +67,7 @@ def search_table(results: list[ModelSummary]) -> Table:
         fmt = "GGUF" if s.fmt == "gguf" else (s.quant or "safetensors")
         table.add_row(
             str(i),
-            s.repo_id,
+            s.repo_id + (" [dim](base?)[/]" if s.likely_base else ""),
             human_count(s.params),
             fmt,
             _vram_cell(s.approx_vram_gib),
@@ -89,6 +90,8 @@ def model_choice_label(s: ModelSummary) -> str:
     ]
     if s.gated:
         parts.append("gated")
+    if s.likely_base:
+        parts.append("base?")
     return "  ".join(parts)
 
 

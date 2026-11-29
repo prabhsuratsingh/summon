@@ -73,7 +73,10 @@ def pick_model(
             with console.status("Searching Hugging Face..."):
                 results = search(query)
             if not results:
-                console.print("[yellow]No matching instruct models.[/] Try a broader search.")
+                console.print(
+                    "[yellow]No matching models.[/] Try a broader search, or type the exact "
+                    "org/repo from huggingface.co."
+                )
                 continue
             choices = [(tables.model_choice_label(s), s.repo_id) for s in results]
             choices.append(("<- Search again", _AGAIN))

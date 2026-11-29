@@ -252,6 +252,14 @@ Secrets go to `keyring` under service `summon`. Config file stores only non-secr
 - Gated + user hasn't accepted → stop with the licence URL **before** renting anything (check by requesting `config.json` with the token).
 - Cache search results for 10 min to keep the UI snappy.
 
+**Search coverage (2026-11-29).** The search used to send `pipeline_tag=text-generation` and drop names without "instruct/chat/-it", which hid most new chat models.
+
+- **What was hidden:** among the top 60 results, 35 for "qwen3" (Qwen3.8 is tagged image-text-to-text), most of Gemma 4 (image-text-to-text or any-to-any), GLM-5.3-Flash, Kimi-K3, `mistralai/Mistral-7B-Instruct-v0.3` (untagged) and `DeepSeek-V3.2` (no chat word in the name).
+- **Pipelines:** the search now filters client-side. It keeps text-generation, image-text-to-text, any-to-any and untagged repos, and drops embedding, reranker, ASR, TTS and OCR repos by name.
+- **Base models:** likely base models are shown marked "base?" instead of hidden; `--instruct` hides them.
+- **Missing weight summaries:** repos without Hugging Face's safetensors summary are shown with an unknown size, and inspecting the repo decides whether it can be served.
+- **Direct entry:** typing an exact `org/repo` skips the search.
+
 ### 4.3 Sizing (`sizing.py`)
 
 ```

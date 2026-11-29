@@ -29,9 +29,11 @@ def model_info(
     tags: list[str] | None = None,
     base_model: str | None = None,
     downloads: int = 1000,
+    pipeline_tag: str | None = "text-generation",
+    no_safetensors_summary: bool = False,
 ) -> SimpleNamespace:
     safetensors = None
-    if gguf is None and params is not None:
+    if gguf is None and params is not None and not no_safetensors_summary:
         safetensors = SimpleNamespace(total=params, parameters=dtypes or {"BF16": params})
     card: dict[str, Any] = {"license": "apache-2.0"}
     if base_model:
@@ -47,6 +49,7 @@ def model_info(
         last_modified=None,
         siblings=[SimpleNamespace(rfilename=n, size=s) for n, s in (files or [])],
         card_data=card,
+        pipeline_tag=pipeline_tag,
     )
 
 

@@ -150,8 +150,8 @@ def models_search(
     gguf: Annotated[
         bool, typer.Option("--gguf", help="Only GGUF repos (Ollama, llama.cpp).")
     ] = False,
-    all_models: Annotated[
-        bool, typer.Option("--all", help="Include base (non-instruct) models.")
+    instruct: Annotated[
+        bool, typer.Option("--instruct", help="Hide models that look like base models.")
     ] = False,
     no_gated: Annotated[bool, typer.Option("--no-gated", help="Hide gated models.")] = False,
     json_: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
@@ -162,7 +162,7 @@ def models_search(
             query,
             limit=limit,
             gguf_only=gguf,
-            instruct_only=not all_models,
+            instruct_only=instruct,
             include_gated=not no_gated,
         )
     if json_:
@@ -171,7 +171,7 @@ def models_search(
             raise typer.Exit(code=1)
         return
     if not results:
-        console.print("[yellow]No matching models.[/] Try a broader query or --all.")
+        console.print("[yellow]No matching models.[/] Try a broader query.")
         raise typer.Exit(code=1)
     console.print(tables.search_table(results))
 

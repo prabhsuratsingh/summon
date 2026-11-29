@@ -162,19 +162,55 @@ def test_search_filters_and_limits() -> None:
     results = search_models("qwen", api=cast(HfApi, api))
     assert [r.repo_id for r in results] == [
         "Qwen/Qwen2.5-7B-Instruct",
+        "meta-llama/Llama-3.1-8B",  # shown, marked base?
         "meta-llama/Llama-3.1-8B-Instruct",
         "bartowski/Qwen2.5-7B-Instruct-GGUF",
     ]
-    assert results[2].fmt == "gguf" and results[2].quant == "GGUF"
+    assert results[1].likely_base and not results[0].likely_base
+    assert results[3].fmt == "gguf" and results[3].quant == "GGUF"
     assert results[0].approx_vram_gib is not None
+    instruct = search_models("qwen", instruct_only=True, api=cast(HfApi, api))
+    assert "meta-llama/Llama-3.1-8B" not in [r.repo_id for r in instruct]
 
-    assert api.list_calls[0]["pipeline_tag"] == "text-generation"
+    # no server-side pipeline filter: chat models carry several tags, or none
+    assert "pipeline_tag" not in api.list_calls[0]
     assert api.list_calls[0]["sort"] == "downloads"
 
     no_gated = search_models("qwen", include_gated=False, limit=1, api=cast(HfApi, api))
     assert [r.repo_id for r in no_gated] == ["Qwen/Qwen2.5-7B-Instruct"]
     everything = search_models("qwen", instruct_only=False, api=cast(HfApi, api))
     assert "meta-llama/Llama-3.1-8B" in [r.repo_id for r in everything]
+
+
+def test_search_keeps_image_capable_and_untagged_chat_models() -> None:
+    """Live 2026-11-29: these were all hidden by a text-generation-only search."""
+    listing = [
+        model_info("Qwen/Qwen3.8-27B", pipeline_tag="image-text-to-text"),
+        model_info("google/gemma-4-E4B-it", pipeline_tag="any-to-any"),
+        model_info("mistralai/Mistral-7B-Instruct-v0.3", pipeline_tag=None),
+        model_info("unsloth/Qwen3.8-27B-GGUF", gguf={"total": 27_000_000_000},
+                   tags=["gguf"], pipeline_tag=None),
+        model_info("deepseek-ai/DeepSeek-V3.2", tags=["text-generation"]),  # chat, no marker
+        model_info("nvidia/Kimi-K2.6-NVFP4", no_safetensors_summary=True),
+        # not chat models
+        model_info("Qwen/Qwen3-Embedding-0.6B", pipeline_tag="feature-extraction"),
+        model_info("Qwen/Qwen3-ASR-1.7B", pipeline_tag="automatic-speech-recognition"),
+        model_info("someone/qwen3-embedding-gguf", tags=["gguf"], gguf={"total": 1},
+                   pipeline_tag=None),
+        model_info("deepseek-ai/DeepSeek-OCR", pipeline_tag="image-text-to-text"),
+    ]  # fmt: skip
+    results = search_models("x", api=cast(HfApi, FakeHfApi(listing=listing)))
+    assert [r.repo_id for r in results] == [
+        "Qwen/Qwen3.8-27B",
+        "google/gemma-4-E4B-it",
+        "mistralai/Mistral-7B-Instruct-v0.3",
+        "unsloth/Qwen3.8-27B-GGUF",
+        "deepseek-ai/DeepSeek-V3.2",
+        "nvidia/Kimi-K2.6-NVFP4",
+    ]
+    kimi = results[-1]
+    assert kimi.fmt == "safetensors" and kimi.params is None and kimi.quant == "FP4"
+    assert kimi.unsupported is None  # inspecting the repo decides
 
 
 def test_search_gguf_only_passes_filter() -> None:
