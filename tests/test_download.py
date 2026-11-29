@@ -201,7 +201,9 @@ class ResumableOrchestrator:
         target = SshTarget("1.2.3.4", 22, None, Path("kh"))
         return Running(dep, target, FakeTunnel(target, 8000))  # type: ignore[arg-type]
 
-    def run(self, dep: db.Deployment, spec: Any, offer_: Any, disk_gib: float) -> Running:
+    def run(
+        self, dep: db.Deployment, spec: Any, offer_: Any, disk_gib: float, spares: Any = ()
+    ) -> Running:
         ResumableOrchestrator.calls.append(f"run:{offer_.id}")
         instance_id = self.client.create_instance(offer_.id, label=dep.label, image="x")
         db.update(dep, instance_id=instance_id, machine_id=offer_.machine_id, dph=offer_.dph_total)

@@ -20,7 +20,7 @@ from rich.text import Text
 from summon import billing, sizing
 from summon.core import config, db, secrets
 from summon.core.errors import SummonError
-from summon.deploy import health
+from summon.deploy import health, readiness
 from summon.deploy.orchestrator import (
     DeployError,
     Orchestrator,
@@ -42,6 +42,8 @@ from summon.ui.progress import ProgressView
 from summon.ui.prompts import Aborted, Prompter
 
 MAX_ATTEMPTS = 3
+SEARCH_LIMIT = 40  # offers fetched by price, then ranked by time to ready
+SHOWN_OFFERS = 10
 _CANCEL = -1
 
 
@@ -61,6 +63,7 @@ class DeployOptions:
     offer_id: int | None = None
     variant: str | None = None  # GGUF quantization, e.g. Q4_K_M
     interruptible: bool = False  # bid price: cheaper, but can be outbid and stopped
+    race: int | None = None  # hosts to rent and race; None = `deploy.race_hosts`
     yes: bool = False  # no prompts: cheapest offer, auto-retry, keep defaults
     keep: bool = False  # leave the instance running at the end
 
@@ -84,6 +87,10 @@ class Plan:
     @property
     def download_bytes(self) -> int | None:
         return self.variant.size_bytes if self.variant else self.details.weights_bytes
+
+    @property
+    def image_bytes(self) -> float:
+        return self.engine.image_pull_gb * 1e9
 
     @property
     def model_label(self) -> str:
@@ -242,10 +249,31 @@ def offer_query(plan: Plan, opts: DeployOptions, max_dph: float, exclude: list[i
         min_compute_cap=registry.min_compute_cap(plan.engine, plan.details),
         gpu_names=opts.gpu_names,
         countries=opts.countries,
+        exclude_countries=config.load().deploy.exclude_countries,
         exclude_machine_ids=exclude,
         interruptible=opts.interruptible,
-        limit=10,
+        limit=SEARCH_LIMIT,
     )
+
+
+def estimates(
+    plan: Plan, offers: list[Offer], opts: DeployOptions
+) -> dict[int, readiness.Estimate]:
+    return {
+        o.id: readiness.estimate(o, price(o, opts), plan.image_bytes, plan.download_bytes)
+        for o in offers
+    }
+
+
+def rank_offers(
+    plan: Plan, offers: list[Offer], opts: DeployOptions
+) -> tuple[list[Offer], dict[int, readiness.Estimate], int]:
+    """Cheapest *start* first (setup time is billed), slow hosts for this model dropped.
+    Returns ``(the best SHOWN_OFFERS, their estimates, how many were dropped as too slow)``."""
+    est = estimates(plan, offers, opts)
+    max_dl = config.load().deploy.max_download_minutes * 60 or None
+    ranked, dropped = readiness.rank(offers, est, max_dl)
+    return ranked[:SHOWN_OFFERS], est, dropped
 
 
 def choose_offer(
@@ -281,6 +309,7 @@ def choose_offer(
             f"No {machines} with >= {plan.vram_per_gpu:.1f} GB per GPU under ${max_dph:.2f}/hr",
             hint="Try a shorter --context, a quantized model, --max-price, or fewer filters.",
         )
+    offers, est, dropped = rank_offers(plan, offers, opts)
     if opts.yes:
         return offers[0]
     console.print(
@@ -288,15 +317,65 @@ def choose_offer(
             offers,
             interruptible=opts.interruptible,
             download_bytes=plan.download_bytes,
+            estimates=est,
             title=f"GPUs with >= {plan.vram_per_gpu:.1f} GB, {plan.disk_gib:.0f} GB disk",
         )
     )
-    choices = [(tables.offer_choice_label(o, opts.interruptible), i) for i, o in enumerate(offers)]
+    if dropped:
+        limit = config.load().deploy.max_download_minutes
+        console.print(
+            f"[dim]Hid {dropped} cheaper host(s) whose network would take over {limit} min "
+            "to download these weights (`deploy.max_download_minutes`).[/]"
+        )
+    choices = [
+        (tables.offer_choice_label(o, opts.interruptible, est.get(o.id)), i)
+        for i, o in enumerate(offers)
+    ]
     choices.append(("Cancel", _CANCEL))
-    index = prompter.select("Pick a GPU (cheapest first):", choices, default=0)
+    index = prompter.select("Pick a GPU (cheapest to get chatting first):", choices, default=0)
     if index == _CANCEL:
         raise SummonError("Cancelled")
     return offers[index]
+
+
+def race_size(opts: DeployOptions) -> int:
+    """How many hosts to rent at once. An explicit --offer is a single, chosen machine."""
+    if opts.offer_id is not None:
+        return 1
+    return opts.race if opts.race is not None else config.load().deploy.race_hosts
+
+
+def race_cost(plan: Plan, offer: Offer, opts: DeployOptions) -> float:
+    """Rough cost of each extra host: billed until the first host is up, plus its image
+    download fee. Estimated from the chosen offer."""
+    hours = readiness.start_seconds(offer, plan.image_bytes) / 3600
+    return price(offer, opts) * hours + offer.download_cost(int(plan.image_bytes))
+
+
+def pick_spares(
+    console: Console,
+    client: VastClient,
+    plan: Plan,
+    opts: DeployOptions,
+    max_dph: float,
+    offer: Offer,
+    excluded: list[int],
+) -> list[Offer]:
+    """The next-best offers on other machines, to race against ``offer``."""
+    n = race_size(opts) - 1
+    if n <= 0:
+        return []
+    skip = {*excluded, offer.machine_id}
+    try:
+        found = client.search_offers(offer_query(plan, opts, max_dph, [m for m in skip if m]))
+    except SummonError:
+        return []  # no race, just the chosen host
+    ranked, _, _ = rank_offers(plan, found, opts)
+    spares = [o for o in ranked if o.id != offer.id and o.machine_id not in skip][:n]
+    if spares:
+        names = ", ".join(f"{o.gpu_label} (${price(o, opts):.3f}/hr)" for o in spares)
+        console.print(f"[dim]Racing against: {names}. The first host up is kept.[/]")
+    return spares
 
 
 def price(offer: Offer, opts: DeployOptions) -> float:
@@ -363,6 +442,7 @@ def confirm_cost(
     each = " each" if offer.num_gpus > 1 else ""
     kind = " · [yellow]interruptible[/]" if opts.interruptible else ""
     dl_cost = offer.download_cost(plan.download_bytes)
+    ready = readiness.estimate(offer, dph, plan.image_bytes, plan.download_bytes)
     dl_line = (
         f"Downloading the weights ({(plan.download_bytes or 0) / 1e9:.1f} GB) costs "
         f"~${dl_cost:.2f} on this host (${offer.inet_down_cost or 0:.3f}/GB)\n"
@@ -377,6 +457,8 @@ def confirm_cost(
                 f"[bold]{offer.gpu_label}[/] {offer.vram_gib:.0f} GB{each} in "
                 f"{offer.country or '?'} · disk {plan.disk_gib:.0f} GB\n"
                 f"{dl_line}"
+                f"Ready in ~{readiness.human_duration(ready.setup_s)} "
+                "[dim](estimate from the host's download speed)[/]\n"
                 f"[bold]${dph:.3f}/hr[/]{kind} · balance "
                 f"{f'${credit:.2f}' if credit is not None else '?'}{hours}\n"
                 "[dim]First start downloads the engine image and the weights; "
@@ -391,6 +473,12 @@ def confirm_cost(
             f"Balance ${credit:.2f} would last under {settings.budget.min_hours * 60:.0f} minutes "
             f"at ${dph:.3f}/hr",
             hint="Add credit at https://cloud.vast.ai/billing/ or lower `budget.min_hours`.",
+        )
+    race = race_size(opts)
+    if race > 1:
+        console.print(
+            f"[dim]Race: summon also rents the next {race - 1} best host(s), keeps the first "
+            f"one to start and destroys the others (~${race_cost(plan, offer, opts):.2f} each).[/]"
         )
     if opts.interruptible:
         console.print(
@@ -538,7 +626,8 @@ def deploy(
         # The host can read anything we send, so the token only goes along when needed.
         hf_token=hub_client.token() if plan.details.gated else None,
         orphan_minutes=settings.deploy.orphan_timeout_minutes,
-        download_bytes=plan.variant.size_bytes if plan.variant else plan.details.weights_bytes,
+        download_bytes=plan.download_bytes,
+        skip_patterns=tuple(plan.details.skip_patterns),
     )
     if spec.hf_token:
         console.print("[dim]Gated model: your HF token is sent to the instance to download it.[/]")
@@ -601,7 +690,8 @@ def _deploy_attempts(
                 if resume:
                     resume = False
                     return orch.resume(dep, spec)
-                return orch.run(dep, spec, offer, plan.disk_gib)
+                spares = pick_spares(console, client, plan, opts, max_dph, offer, excluded)
+                return orch.run(dep, spec, offer, plan.disk_gib, spares)
         except OfferUnavailableError:
             console.print("[yellow]That offer was just taken.[/] Picking the next one.")
             db.update(dep, status=Phase.CREATING.value, instance_id=None)

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import tomli_w
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -68,6 +68,29 @@ class DeploySettings(BaseModel):
     default_engine: EngineName | None = Field(
         default=None, description="Preselected engine in the deploy wizard."
     )
+    race_hosts: int = Field(
+        default=1,
+        ge=1,
+        le=3,
+        description="Rent this many hosts per deploy and keep the first one up (1 = no race).",
+    )
+    # China: huggingface.co is often unreachable from there, so model downloads fail.
+    exclude_countries: list[str] = Field(
+        default_factory=lambda: ["CN"],
+        description="Never offer hosts in these countries: 2-letter codes, comma-separated "
+        "('off' = none). --country overrides it.",
+    )
+
+    @field_validator("exclude_countries", mode="before")
+    @classmethod
+    def _country_list(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if value.strip().lower() == "off":
+                return []
+            value = value.split(",")
+        if isinstance(value, list):
+            return [str(c).strip().upper() for c in value if str(c).strip()]
+        return value
 
 
 class ChatSettings(BaseModel):

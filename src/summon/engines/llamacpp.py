@@ -53,7 +53,8 @@ class LlamaCppEngine:
     name = "llamacpp"
     label = "llama.cpp"
     image = "ghcr.io/ggml-org/llama.cpp:server-cuda-b12826"
-    image_gib = 6.0  # 2.6 GB compressed
+    image_gib = 6.0
+    image_pull_gb = 2.6  # compressed
     port = 8080
     min_compute_cap = 610  # Pascal or newer
     min_cuda = 12.8

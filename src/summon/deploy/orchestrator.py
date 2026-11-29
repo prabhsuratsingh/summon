@@ -11,7 +11,7 @@ does not fit is not. Every transition is written to the local DB.
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,7 +32,11 @@ from summon.engines.base import (
     Engine,
     Phase,
 )
-from summon.providers.vast.client import InstanceFailedError, VastClient
+from summon.providers.vast.client import (
+    InstanceFailedError,
+    OfferUnavailableError,
+    VastClient,
+)
 from summon.providers.vast.models import Instance, Offer
 
 ProgressFn = Callable[[Phase, str], None]
@@ -162,6 +166,19 @@ def new_name(repo_id: str) -> str:
 
 def new_api_key() -> str:
     return secrets.token_urlsafe(32)
+
+
+@dataclass
+class Racer:
+    """One instance in a race for the fastest host (see :meth:`Orchestrator.race`)."""
+
+    offer: Offer
+    instance_id: int
+    created: float  # clock() when rented
+    dph: float
+    status: str = "renting"
+    out: str | None = None  # why it dropped out
+    dropped: bool = False  # destroyed by us
 
 
 @dataclass
@@ -367,10 +384,145 @@ class Orchestrator:
                 tunnel.close()
             raise
 
-    def run(self, dep: db.Deployment, spec: DeploySpec, offer: Offer, disk_gib: float) -> Running:
-        """All steps. The caller owns cleanup (destroy) when this raises."""
+    def race(
+        self,
+        dep: db.Deployment,
+        spec: DeploySpec,
+        offer: Offer,
+        spares: Sequence[Offer],
+        disk_gib: float,
+    ) -> Instance:
+        """Rent ``spares`` next to ``dep``'s instance (on ``offer``) and keep whichever
+        host starts first.
+
+        Starting the engine image is where hosts differ most (a 10 GB pull at 0.3-5 Gbps,
+        and now and then a host that never starts). Spares get the same label and onstart.
+        The losers are destroyed as soon as there is a winner, and on any error or Ctrl+C;
+        if a spare wins, ``dep`` switches to it. Only instances this call rented, plus
+        ``dep``'s own, are ever destroyed.
+        """
+        assert dep.instance_id is not None
+        racers = [Racer(offer, dep.instance_id, self.clock(), dep.dph or 0.0)]
+        try:
+            for spare in spares:
+                try:
+                    iid = self.client.create_instance(
+                        spare.id,
+                        image=self.engine.image,
+                        disk_gib=disk_gib,
+                        label=dep.label,
+                        onstart=self.engine.onstart(spec),
+                        runtype="ssh_direct",
+                        bid_price=spare.bid_price() if self.interruptible else None,
+                    )
+                except (OfferUnavailableError, ServiceError):
+                    continue  # racing with fewer hosts is fine
+                dph = spare.bid_dph_total() if self.interruptible else spare.dph_total
+                racers.append(Racer(spare, iid, self.clock(), dph))
+            if len(racers) == 1:
+                return self.wait_instance(dep)
+            winner, inst = self._first_up(dep, racers)
+            if winner is not racers[0]:
+                self._switch(dep, racers[0], winner, disk_gib)
+            return inst
+        finally:
+            for r in racers:
+                if r.instance_id != dep.instance_id:
+                    self._drop(dep, r)
+
+    def _first_up(self, dep: db.Deployment, racers: list[Racer]) -> tuple[Racer, Instance]:
+        self._phase(dep, Phase.PULLING_IMAGE, f"racing {len(racers)} hosts")
+        started = self.clock()
+        misses = 0
+        while True:
+            for r in racers:
+                if r.out:
+                    continue
+                try:
+                    inst = self.client.get_instance(r.instance_id)
+                except ServiceError:
+                    misses += 1  # a rate limit or network blip: skip this poll
+                    if misses >= 6 * len(racers):
+                        raise
+                    continue
+                if inst is None:
+                    self._out(r, "it disappeared")
+                    continue
+                if inst.is_running and inst.ssh_endpoints:
+                    return r, inst
+                msg = (inst.status_msg or inst.status).strip().splitlines()
+                r.status = msg[-1][:40] if msg else inst.status
+                silent = inst.actual_status is None and not (inst.status_msg or "").strip()
+                if inst.failure:
+                    self._out(r, inst.failure)
+                elif silent and self.clock() - r.created > self.t.no_start_s:
+                    self._out(r, "no status from the host")
+            if all(r.out for r in racers):
+                reasons = "; ".join(f"{r.offer.gpu_label}: {r.out}" for r in racers)
+                raise DeployError(
+                    f"None of the {len(racers)} hosts started ({reasons})",
+                    hint="Problems with those machines; others usually work.",
+                    phase=Phase.PULLING_IMAGE,
+                    host_problem=True,
+                )
+            if self.clock() - started > self.t.image_s:
+                raise DeployError(
+                    f"No host started within {int(self.t.image_s // 60)} minutes",
+                    hint="Those machines are slow or stuck; others usually work.",
+                    phase=Phase.PULLING_IMAGE,
+                    host_problem=True,
+                )
+            states = [f"{r.offer.gpu_label}: {'failed' if r.out else r.status}" for r in racers]
+            self.progress(Phase.PULLING_IMAGE, " | ".join(states)[:160])
+            self.sleep(self.t.poll_s)
+
+    def _out(self, r: Racer, reason: str) -> None:
+        r.out = reason
+        self.warn(f"{r.offer.gpu_label} (instance {r.instance_id}) dropped out: {reason}")
+
+    def _switch(self, dep: db.Deployment, old: Racer, new: Racer, disk_gib: float) -> None:
+        """Point ``dep`` at the winning spare and destroy the instance it had."""
+        self._drop(dep, old)
+        o = new.offer
+        db.update(
+            dep,
+            instance_id=new.instance_id,
+            offer_id=o.id,
+            machine_id=o.machine_id,
+            gpu_name=o.gpu_label,
+            dph=new.dph,
+            storage_dph=o.storage_dph(disk_gib),
+        )
+        self.progress(Phase.PULLING_IMAGE, f"{o.gpu_label} in {o.country or '?'} won the race")
+
+    def _drop(self, dep: db.Deployment, r: Racer) -> None:
+        """Destroy a racer and book what it cost on ``dep`` (once)."""
+        if r.dropped:
+            return
+        r.dropped = True
+        try:
+            self.client.destroy_instance(r.instance_id)
+        except ServiceError as exc:
+            self.warn(
+                f"Could not destroy spare instance {r.instance_id} ({exc.message}); it is "
+                f"still billing. Destroy it with: summon vast destroy {r.instance_id}"
+            )
+            return
+        hours = max(0.0, self.clock() - r.created) / 3600
+        db.update(dep, cost_usd=(dep.cost_usd or 0.0) + r.dph * hours)
+
+    def run(
+        self,
+        dep: db.Deployment,
+        spec: DeploySpec,
+        offer: Offer,
+        disk_gib: float,
+        spares: Sequence[Offer] = (),
+    ) -> Running:
+        """All steps. The caller owns cleanup (destroy) when this raises. With ``spares``,
+        the hosts race to start the engine image and the first one up is kept."""
         self.create(dep, spec, offer, disk_gib)
-        inst = self.wait_instance(dep)
+        inst = self.race(dep, spec, offer, spares, disk_gib) if spares else self.wait_instance(dep)
         target = self.connect(dep, inst)
         tunnel = self.wait_engine(dep, target, spec)
         return Running(dep, target, tunnel)

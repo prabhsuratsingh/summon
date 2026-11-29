@@ -55,6 +55,10 @@ class ModelDetails:
     arch_source: str | None = None  # where `arch` came from
     max_context: int | None = None
     unsupported: str | None = None
+    # Weight files no engine loads that a plain "*.safetensors" download still fetches
+    # (as glob patterns), with their total size. See duplicate_weights().
+    skip_patterns: list[str] = field(default_factory=list)
+    skip_bytes: int = 0
 
     @property
     def engines(self) -> list[str]:
@@ -162,6 +166,27 @@ def safetensors_weight_bytes(files: list[tuple[str, int]]) -> int | None:
     return sum(s for _, s in chosen) or None
 
 
+def duplicate_weights(files: list[tuple[str, int]]) -> tuple[list[str], int]:
+    """Weight copies a ``*.safetensors`` download would fetch but no engine loads:
+    Mistral-format ``consolidated*.safetensors`` next to the HF shards, and safetensors
+    in subfolders (``original/``, alternative variants). Returns ``(glob patterns, bytes)``.
+    SGLang downloads these (vLLM reads the shard index first and does not)."""
+    top = [n for n, _ in files if "/" not in n and n.endswith(".safetensors")]
+    shards = [n for n in top if not n.startswith("consolidated")]
+    patterns: list[str] = []
+    skipped = 0
+    if shards and len(shards) < len(top):
+        patterns.append("consolidated*.safetensors")
+        skipped += sum(s for n, s in files if "/" not in n and n.startswith("consolidated"))
+    if top:
+        dirs = sorted(
+            {n.split("/", 1)[0] for n, _ in files if "/" in n and n.endswith(".safetensors")}
+        )
+        patterns += [f"{d}/*" for d in dirs]
+        skipped += sum(s for n, s in files if "/" in n and n.split("/", 1)[0] in dirs)
+    return patterns, skipped
+
+
 def check_access(repo_id: str, hf_token: str | None, api: HfApi) -> Access:
     try:
         api.auth_check(repo_id, token=hf_token)
@@ -233,6 +258,7 @@ def inspect_model(
         quant = detect_quant(repo_id, tags, (st.parameters or {}).keys() if st else ())
         weights = safetensors_weight_bytes(files)
         gguf_ctx = None
+    skip_patterns, skip_bytes = duplicate_weights(files) if fmt == "safetensors" else ([], 0)
 
     # Architecture: this repo's config.json, else the base model's (GGUF repos rarely ship one).
     arch, arch_source = None, None
@@ -262,4 +288,6 @@ def inspect_model(
         arch_source=arch_source,
         max_context=max_ctx,
         unsupported=unsupported,
+        skip_patterns=skip_patterns,
+        skip_bytes=skip_bytes,
     )

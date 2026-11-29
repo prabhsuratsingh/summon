@@ -480,6 +480,38 @@ Measured: the engine image start was 21 s on a host that had the image cached an
 - **Download fees:** Vast hosts charge per GB downloaded (`inet_down_cost`: median $0.005/GB, up to $0.04/GB across 40 offers). summon's cost estimates did not include this. The GPU list now has a "Weights DL" column with the fee for this model on each host, and the confirm step shows it when it is $0.01 or more.
   - **Unexplained gap:** the account balance fell about $0.85 more than summon's recorded costs on 2026-11-28. Download fees and time before the container starts (not counted in Vast's uptime-based estimate) are the likely causes. Vast's v1 invoices endpoint rejected every date format tried, so this is not confirmed.
 
+**Time to ready (2026-11-29, user request: what else can we do about download speed and commissioning).** Neither can be fixed on our side: both are the host's network and Docker. What summon controls is which hosts it picks, how much it downloads, and how long it waits on a bad host.
+
+- **Offers ranked by time to ready** (`deploy/readiness.py`):
+  - **Estimate:** setup ≈ 60 s boot + (compressed image + weights) ÷ (advertised `inet_down` × 0.5, capped at 400 MB/s) + weights ÷ 1.5 GB/s load + 45 s warm-up. The 0.5 factor comes from the live measurements above. The UI shows the figure with a "~".
+  - **Ranking:** the wizard fetches 40 offers by price and sorts them by first-hour cost = $/hr × (setup + 1 h) + download fees (image + weights), then shows the top 10. Hosts whose weight download alone would exceed `deploy.max_download_minutes` are hidden, unless that would hide them all.
+  - **Effect on small models:** setup barely differs between hosts, so the order stays close to price.
+  - **Live check (DeepSeek-R1-Distill-Qwen-32B, 65 GB, search only):** the cheapest host ($1.28/hr, 641 Mbps, about 34 min to ready) moved to #10. First is a 4985 Mbps host at $1.51/hr, about 7 min to ready.
+  - **UI:** the GPU table gains "Ready" and "1st hour" columns. The pick list and the confirm panel show the estimated time to ready.
+- **Duplicate weights:**
+  - **vLLM** (checked in its source): when the repo has a shard index it reads it first and downloads only the shards it lists. Repos with `consolidated*.safetensors` switch it to Mistral format, which downloads only the consolidated file. Either way it fetches one copy.
+  - **SGLang** downloads every root-level `*.safetensors` match (huggingface_hub's fnmatch also matches subfolders) and drops the duplicates only after downloading. That is twice the download for Mistral repos: 29 instead of 14.5 GB for Mistral-7B-Instruct-v0.3, and 96 instead of 48 GB for Mistral-Small-3.2-24B.
+  - **Fix:** `inspect.duplicate_weights()` finds the duplicate copies (consolidated files next to the shards, and safetensors in subfolders). When there are any, SGLang's run.sh first runs `snapshot_download(local_dir=$HF_HOME/local/<repo>, ignore_patterns=duplicates + other weight formats)` and serves that folder. Repos without duplicates are unchanged.
+  - **Live (Mistral-7B-Instruct-v0.3, SGLang, RTX A5000 US):** 14 files fetched; on disk only the three shards (14.5 GB), no `consolidated.safetensors`, HF_HOME 14 GB in total. Image 6m29s, weights 2m36s, load 56s, replied at 13 tok/s.
+- **Hosts in China are excluded by default** (`deploy.exclude_countries = ["CN"]`, user decision 2026-11-29):
+  - **Why:** huggingface.co is often unreachable from China, and the ranking had put a Chinese host first for Mistral-7B.
+  - **How:** the search sends `geolocation: {notin: [...]}`, which Vast honours (checked live: 16 of 200 offers were CN before, 0 after). It applies to the wizard and to `gpus search`.
+  - **Overrides:** an explicit `--country` replaces the exclusion. `summon config set deploy.exclude_countries off` turns it off, and a comma-separated value sets the list.
+- **Racing hosts** (`--race N`, `deploy.race_hosts`, default 1, at most 3):
+  - **Setup:** `Orchestrator.race` rents the next-best offers on other machines alongside the chosen one, with the same label and onstart.
+  - **Winner:** the first instance that is running with SSH. The others are destroyed straight away, and in a `finally`, so this also covers errors and Ctrl+C.
+  - **If a spare wins,** the deployment switches to it (instance, offer, machine, $/hr) and the original instance is destroyed.
+  - **Cost:** each loser's minutes are added to `cost_usd`.
+  - **Failures:** a host that fails, or reports nothing for `no_start_s`, drops out. If all drop out, the error is a host problem. The chosen instance is left for the wizard to clean up as before.
+  - **Off for `--offer`,** where the user picked one specific machine.
+  - **Price:** the confirm step shows the estimated cost of each extra host: $/hr × time until the image is running + the image download fee.
+  - **Live (Qwen2.5-0.5B, vLLM, `--race 2 --yes`, about $0.065 in total):**
+    - **Race 1:** the spare dropped out silently. The primary (RTX 3060 Ti) started after 20 min and then refused SSH ("Permission denied (publickey)" via the proxy: a host problem). It was destroyed and the deploy retried.
+    - **Race 2:** the primary (RTX 3060) started first, after 11 min. The spare (RTX 4060) was destroyed, the deploy reached ready, and no instances were left.
+    - **Fixes from this run:**
+      - A spare dropping out is now printed with its reason.
+      - Image pulls are now estimated at no more than 20 MB/s (`IMAGE_RATE`). The network-only estimate said "~5 min" for pulls that took 11 and 20 min. The 10 GB vLLM image now estimates about 9 min, which errs high on good hosts (the SGLang run above pulled 14.5 GB in 6.5 min).
+
 Suggested first test model: `Qwen/Qwen2.5-0.5B-Instruct` (≈1 GB, ungated, runs on any GPU) — fast cycles, cents per test.
 
 ---

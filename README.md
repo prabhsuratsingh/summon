@@ -69,8 +69,11 @@ The deploy wizard has four steps:
 
 1. **Model.** Search Hugging Face. For GGUF repos, also pick a quantization.
 2. **Engine.** The recommended engine is preselected. You also choose the context length.
-3. **GPU.** Pick from offers that fit the model. Each shows its price, reliability and
-   download speed.
+3. **GPU.** Pick from offers that fit the model. Each shows its price, reliability, download
+   speed and an estimate of how long it takes to be ready. Offers are sorted by what the
+   first hour really costs: setup time (which bills) plus an hour of chat plus download fees.
+   A host that is a little cheaper but takes 30 minutes to download the model ranks below a
+   fast one, and hosts too slow for the model are hidden.
 4. **Confirm.** Nothing is rented until you say yes.
 
 After the model loads, the chat opens. When you leave, summon asks what to do with the
@@ -86,6 +89,14 @@ and skips both downloads.
 While it is paused, the GPU is free for someone else to rent. If it is taken when you
 resume, summon pauses the instance again and offers to deploy the same model on another
 GPU. Interruptible instances can't be paused.
+
+### Racing hosts
+
+How fast a host starts the engine image varies a lot, and now and then a host never starts.
+`summon deploy --race 2` rents the next-best host as well, keeps whichever starts first and
+destroys the other at once. The extra host bills only for those few minutes plus its image
+download fee, usually a few cents (the confirm step shows the estimate). To race on every
+deploy, set `summon config set deploy.race_hosts 2`.
 
 ## Choosing a model and engine
 
@@ -193,6 +204,7 @@ Commands that take `NAME` work without it when only one deployment is active.
 | `--max-price X` | $/hr cap |
 | `--offer ID` | rent this offer from `summon gpus search` |
 | `--interruptible` | bid for a cheaper GPU that can be stopped |
+| `--race N` | rent N hosts (up to 3), keep the first one up, destroy the rest |
 | `--keep` | leave the instance running at the end |
 | `-y, --yes` | no prompts: cheapest fitting GPU, then a test message, then destroy |
 
@@ -220,7 +232,9 @@ value `none` restores the default.
 | `deploy.idle_timeout_minutes` | 30 | destroy after this long idle in chat (0 = never) |
 | `deploy.orphan_timeout_minutes` | 120 | on-instance watchdog (0 = off) |
 | `deploy.download_stall_minutes` | 10 | a download with no progress for this long is stuck (0 = off) |
-| `deploy.max_download_minutes` | 45 | warn when a download will take longer than this (0 = off) |
+| `deploy.max_download_minutes` | 45 | hide hosts whose download would take longer than this, and warn when one does (0 = off) |
+| `deploy.race_hosts` | 1 | hosts to rent per deploy, keeping the first one up (1 = no race) |
+| `deploy.exclude_countries` | CN | never offer hosts in these countries, comma-separated (`off` = none). Hosts in China often can't reach Hugging Face. `--country` overrides it. |
 | `deploy.idle_action` | destroy | what the idle timeout does: `destroy` or `pause` |
 | `deploy.destroy_on_exit` | true | make "destroy" the default when chat ends |
 | `deploy.default_engine` | - | preselect an engine in the wizard |
@@ -235,7 +249,8 @@ database and secrets are kept.
 
 | Problem | What to do |
 | --- | --- |
-| "Download the weights" is slow or stuck | The host's network is slow. summon shows the speed, offers another machine after 10 minutes with no progress, and warns when the estimate is long. A quantized model downloads much faster. |
+| "Download the weights" is slow or stuck | The host's network is slow. summon shows the speed, offers another machine after 10 minutes with no progress, and warns when the estimate is long. Pick an offer with a shorter "Ready" time; a quantized model downloads much faster. |
+| "Start the engine image" takes long | That host pulls images slowly or is stuck. `--race 2` rents a second host and keeps whichever starts first. |
 | "No GPU offers with >= N GB" | Use a shorter `--context`, a quantized model or a higher `--max-price`. If the wizard offers it, split the model across several GPUs. |
 | The engine fails while loading | summon shows the reason and the end of the log. Out-of-memory errors mean a smaller context or a bigger GPU. "Not supported" means trying another engine. |
 | An interruptible instance stopped | It was probably outbid. Run `summon destroy NAME` to stop the disk billing, then deploy again. |

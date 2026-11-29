@@ -105,6 +105,7 @@ def gpus_search(
         min_compute_cap=min_cc or None,
         gpu_names=gpu or [],
         countries=country or [],
+        exclude_countries=config.load().deploy.exclude_countries,
         interruptible=interruptible,
         sort=sort,  # type: ignore[arg-type]
         limit=limit,

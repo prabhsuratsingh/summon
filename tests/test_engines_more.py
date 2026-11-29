@@ -213,7 +213,9 @@ class Capture:
     def __init__(self, client: FakeVast, engine: Any, **kw: Any) -> None:
         self.client, self.engine = client, engine
 
-    def run(self, dep: db.Deployment, spec_: DeploySpec, offer: Any, disk_gib: float) -> Any:
+    def run(
+        self, dep: db.Deployment, spec_: DeploySpec, offer: Any, disk_gib: float, spares: Any = ()
+    ) -> Any:
         Capture.specs.append(spec_)
         raise KeyboardInterrupt  # stop before anything is rented
 

@@ -19,8 +19,13 @@ from summon.engines.base import (
     _f,
     match_failure,
     render_onstart,
+    shell_command,
 )
 from summon.hub.inspect import ModelDetails
+
+# Where a repo is pre-downloaded when SGLang would fetch duplicate weights (inside HF_HOME,
+# so the download progress counts it).
+LOCAL_MODELS = f"{HF_HOME}/local"
 
 MEM_FRACTION_STATIC = 0.85  # weights + KV cache; the rest is activations/CUDA graphs
 
@@ -49,11 +54,25 @@ _FAILURES: tuple[Failure, ...] = (
 )
 
 
+# Other weight formats SGLang does not load when safetensors exist: a download without an
+# allow-list would fetch them too.
+OTHER_WEIGHTS = ("*.bin", "*.pt", "*.pth", "*.ckpt", "*.h5", "*.msgpack", "*.onnx*", "*.gguf")
+
+
+def predownload_command(repo_id: str, local_dir: str, ignore: tuple[str, ...]) -> str:
+    script = (
+        "import sys; from huggingface_hub import snapshot_download as d; "
+        "d(sys.argv[1], local_dir=sys.argv[2], ignore_patterns=sys.argv[3:])"
+    )
+    return shell_command(["python3", "-c", script, repo_id, local_dir, *ignore, *OTHER_WEIGHTS])
+
+
 class SglangEngine:
     name = "sglang"
     label = "SGLang"
     image = "lmsysorg/sglang:v0.5.23-runtime"
-    image_gib = 35.0  # 14.5 GB compressed
+    image_gib = 35.0
+    image_pull_gb = 14.5  # compressed
     port = 30000
     min_compute_cap = 800  # FlashInfer kernels: Ampere or newer
     min_cuda = 13.0
@@ -81,12 +100,13 @@ class SglangEngine:
         return repo_id
 
     def onstart(self, spec: DeploySpec) -> str:
+        model_path = f"{LOCAL_MODELS}/{spec.repo_id}" if spec.skip_patterns else spec.repo_id
         command = [
             "python3",
             "-m",
             "sglang.launch_server",
             "--model-path",
-            spec.repo_id,
+            model_path,
             "--host",
             "127.0.0.1",
             "--port",
@@ -104,8 +124,16 @@ class SglangEngine:
         secrets = {"SERVER_API_KEY": spec.api_key}
         if spec.hf_token:
             secrets["HF_TOKEN"] = spec.hf_token
+        body: list[str] | str = command
+        if spec.skip_patterns:
+            # SGLang downloads every "*.safetensors" in the repo and only then drops the
+            # duplicates (e.g. Mistral's consolidated.safetensors: twice the download).
+            # Fetch just what it loads into a local folder and serve that instead.
+            body = f"{predownload_command(spec.repo_id, model_path, spec.skip_patterns)} && " + (
+                shell_command(command)
+            )
         return render_onstart(
-            command,
+            body,
             secrets,
             env=HF_ENV,
             orphan_minutes=spec.orphan_minutes,

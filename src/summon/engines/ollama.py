@@ -58,7 +58,8 @@ class OllamaEngine:
     name = "ollama"
     label = "Ollama"
     image = "ollama/ollama:0.40.19"
-    image_gib = 8.0  # 3.4 GB compressed
+    image_gib = 8.0
+    image_pull_gb = 3.4  # compressed
     port = 11434
     min_compute_cap = 610
     min_cuda = 12.0

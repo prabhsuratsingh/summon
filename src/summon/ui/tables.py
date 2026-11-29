@@ -10,6 +10,7 @@ from rich.text import Text
 from summon import sizing
 from summon.billing import cost_so_far
 from summon.core.db import PAUSED, Deployment
+from summon.deploy import readiness
 from summon.hub import client
 from summon.hub.inspect import Access, GgufVariant, ModelDetails
 from summon.hub.search import APPROX_CONTEXT, ModelSummary
@@ -215,6 +216,7 @@ def offers_table(
     interruptible: bool = False,
     title: str = "",
     download_bytes: int | None = None,
+    estimates: dict[int, readiness.Estimate] | None = None,
 ) -> Table:
     table = Table(
         title=title or "Vast.ai offers",
@@ -224,6 +226,13 @@ def offers_table(
             + (
                 "Weights DL = what the host charges to download the weights (once). "
                 if download_bytes
+                else ""
+            )
+            + (
+                "Ready = estimated time from renting to chatting (image + weights at this "
+                "host's speed). 1st hour = setup (billed) + 1 h of chat + download fees; "
+                "offers are sorted by it. "
+                if estimates
                 else ""
             )
             + (
@@ -243,6 +252,9 @@ def offers_table(
     table.add_column("Down", justify="right")
     if download_bytes:
         table.add_column("Weights DL", justify="right")
+    if estimates:
+        table.add_column("Ready", justify="right")
+        table.add_column("1st hour", justify="right", style="bold")
     table.add_column("CUDA", justify="right")
     table.add_column("Where")
     for i, o in enumerate(offers, 1):
@@ -260,18 +272,28 @@ def offers_table(
         if download_bytes:
             dl = o.download_cost(download_bytes)
             cells.append(f"[yellow]${dl:.2f}[/]" if dl >= 0.10 else f"${dl:.2f}")
+        if estimates:
+            e = estimates.get(o.id)
+            cells += (
+                [f"~{readiness.human_duration(e.setup_s)}", f"${e.first_hour_cost:.2f}"]
+                if e
+                else ["-", "-"]
+            )
         cells += [f"{o.cuda_max_good:g}" if o.cuda_max_good else "-", o.country or "-"]
         table.add_row(*cells)
     return table
 
 
-def offer_choice_label(o: Offer, interruptible: bool = False) -> str:
+def offer_choice_label(
+    o: Offer, interruptible: bool = False, estimate: readiness.Estimate | None = None
+) -> str:
     price = o.bid_dph_total() if interruptible else o.dph_total
     rel = o.reliability_score
+    ready = f"  ready ~{readiness.human_duration(estimate.setup_s):>7}" if estimate else ""
     return (
         f"{o.gpu_label:<20} {o.vram_gib:>4.0f} GB  ${price:>6.3f}/hr  "
         f"{(f'{rel:.1%}' if rel is not None else '-'):>6}  "
-        f"{(f'{o.inet_down:.0f}' if o.inet_down else '-'):>5} Mbps  {o.country or '-'}"
+        f"{(f'{o.inet_down:.0f}' if o.inet_down else '-'):>5} Mbps  {o.country or '-'}{ready}"
     )
 
 

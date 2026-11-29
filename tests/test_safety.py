@@ -179,7 +179,9 @@ class _InterruptDuringCreate:
     def __init__(self, client: FakeVast, engine: Any, **kw: Any) -> None:
         self.client = client
 
-    def run(self, dep: db.Deployment, spec: Any, offer_: Any, disk_gib: float) -> Any:
+    def run(
+        self, dep: db.Deployment, spec: Any, offer_: Any, disk_gib: float, spares: Any = ()
+    ) -> Any:
         self.client.create_instance(offer_.id, label=dep.label)
         raise KeyboardInterrupt
 
@@ -204,7 +206,9 @@ def test_spec_carries_orphan_timeout(ssh_key: None) -> None:
     seen: list[DeploySpec] = []
 
     class Capture(_InterruptDuringCreate):
-        def run(self, dep: db.Deployment, spec: Any, offer_: Any, disk_gib: float) -> Any:
+        def run(
+            self, dep: db.Deployment, spec: Any, offer_: Any, disk_gib: float, spares: Any = ()
+        ) -> Any:
             seen.append(spec)
             raise KeyboardInterrupt
 

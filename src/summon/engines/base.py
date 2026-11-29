@@ -91,6 +91,7 @@ class DeploySpec:
     model_file: str | None = None  # GGUF engines: the file (first shard) to load
     orphan_minutes: int = 0  # instance destroys itself after this long without contact
     download_bytes: int | None = None  # expected weight bytes, for download progress
+    skip_patterns: tuple[str, ...] = ()  # duplicate weight files not to download
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,7 @@ class Engine(Protocol):
     label: str  # "vLLM"
     image: str  # Docker image, pinned
     image_gib: float  # unpacked image size, for disk sizing
+    image_pull_gb: float  # compressed: what the host downloads, for time-to-ready
     port: int  # port the engine listens on inside the instance
     min_compute_cap: int  # Vast compute_cap x100
     min_cuda: float  # minimum host CUDA version (Vast cuda_max_good) for the image

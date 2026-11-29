@@ -34,6 +34,7 @@ class OfferQuery:
     min_compute_cap: int | None = 750  # vLLM/SGLang need >= sm_70/sm_75; Turing+ by default
     gpu_names: list[str] = field(default_factory=list)  # e.g. ["RTX 4090", "A100 SXM4"]
     countries: list[str] = field(default_factory=list)  # 2-letter codes
+    exclude_countries: list[str] = field(default_factory=list)  # ignored when countries is set
     exclude_machine_ids: list[int] = field(default_factory=list)  # hosts that failed us
     interruptible: bool = False
     verified: bool = True
@@ -70,6 +71,8 @@ class OfferQuery:
             body["gpu_name"] = {"in": [n.replace("_", " ") for n in self.gpu_names]}
         if self.countries:
             body["geolocation"] = {"in": [c.upper() for c in self.countries]}
+        elif self.exclude_countries:
+            body["geolocation"] = {"notin": [c.upper() for c in self.exclude_countries]}
         if self.exclude_machine_ids:
             body["machine_id"] = {"notin": sorted(set(self.exclude_machine_ids))}
         return body

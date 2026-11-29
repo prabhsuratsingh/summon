@@ -57,6 +57,16 @@ def deploy(
             "--interruptible", help="Bid for a cheaper GPU that stops if someone outbids you."
         ),
     ] = False,
+    race: Annotated[
+        int | None,
+        typer.Option(
+            "--race",
+            min=1,
+            max=3,
+            help="Rent N hosts, keep the first that starts, destroy the rest (costs a few "
+            "cents per extra host).",
+        ),
+    ] = None,
     yes: Annotated[
         bool, typer.Option("--yes", "-y", help="No prompts: cheapest GPU, defaults, auto-retry.")
     ] = False,
@@ -80,6 +90,7 @@ def deploy(
         offer_id=offer,
         variant=variant,
         interruptible=interruptible,
+        race=race,
         yes=yes,
         keep=keep,
     )

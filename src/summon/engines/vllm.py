@@ -53,7 +53,8 @@ class VllmEngine:
     name = "vllm"
     label = "vLLM"
     image = "vllm/vllm-openai:v0.34.0"
-    image_gib = 25.0  # 10 GB compressed
+    image_gib = 25.0
+    image_pull_gb = 10.0  # compressed
     port = 8000
     # The image has kernels for 7.5, but Turing lacks bf16 and FlashAttention; Ampere+
     # avoids a class of startup failures for a few cents more.
