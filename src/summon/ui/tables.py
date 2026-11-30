@@ -52,7 +52,8 @@ def search_table(results: list[ModelSummary]) -> Table:
         caption=(
             f"VRAM: rough estimate at {APPROX_CONTEXT // 1024}k context, smallest fitting GPU "
             "in brackets. GGUF assumes Q4_K_M. Run `summon models info <repo>` for exact numbers. "
-            "base? = no sign of chat tuning in the name; it may not follow instructions."
+            "(base) = probably a base model, going by its name: it continues text rather "
+            "than chats. Pick its Instruct version to chat."
         ),
         header_style="bold",
         caption_justify="left",
@@ -68,7 +69,7 @@ def search_table(results: list[ModelSummary]) -> Table:
         fmt = "GGUF" if s.fmt == "gguf" else (s.quant or "safetensors")
         table.add_row(
             str(i),
-            s.repo_id + (" [dim](base?)[/]" if s.likely_base else ""),
+            s.repo_id + (" [dim](base)[/]" if s.likely_base else ""),
             human_count(s.params),
             fmt,
             _vram_cell(s.approx_vram_gib),
@@ -82,8 +83,9 @@ def model_choice_label(s: ModelSummary) -> str:
     """One line for interactive pickers."""
     fmt = "GGUF" if s.fmt == "gguf" else (s.quant or "safetensors")
     vram = s.approx_vram_gib
+    repo = s.repo_id if len(s.repo_id) <= REPO_WIDTH else s.repo_id[: REPO_WIDTH - 1] + "…"
     parts = [
-        f"{s.repo_id:<48}",
+        f"{repo:<{REPO_WIDTH}}",
         f"{human_count(s.params):>6}",
         f"{fmt:<6}",
         f"~{vram:.0f}GB" if vram else "   -  ",
@@ -92,8 +94,11 @@ def model_choice_label(s: ModelSummary) -> str:
     if s.gated:
         parts.append("gated")
     if s.likely_base:
-        parts.append("base?")
+        parts.append("(base)")
     return "  ".join(parts)
+
+
+REPO_WIDTH = 46  # keeps a picker line within a 100-column dialog
 
 
 def variant_choice_label(v: GgufVariant, details: ModelDetails, context: int) -> str:

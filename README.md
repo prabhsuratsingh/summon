@@ -50,20 +50,37 @@ registers it with Vast.ai. It stores the secrets in your system keyring.
 
 ## Quick start
 
-Run `summon` with no arguments for a menu. Every item in it is also a command:
+Run `summon` with no arguments to open the full-screen app. It works like neovim: it takes
+over the terminal until you quit.
 
 ```
-summon 0.1.0 - open LLMs on rented GPUs
-nothing running
-? What would you like to do?
-❯ Deploy a new model
-  Past deployments
-  Saved conversations
-  Credits and spending
-  Settings
-  Credentials
-  Quit
+ summon 0.1.0 · balance $10.84 · 1 ready
+┌ Deployments ─────────────────┬ Overview  Chat  Logs  Output ─────────────────┐
+│ qwen2.5-7b-a1f3  ready  0.32 │ > what is the integral of x² from 0 to 3?     │
+│ mistral-7b-c2d4  paused 0.24 │ ∫₀³ x² dx = [x³/3]₀³ = 9                      │
+│                              │ 41 tok/s · 38 tokens                          │
+│ Balance  $10.84              │                                               │
+│ Burn     $0.320/hr           │ Message Qwen/Qwen2.5-7B-Instruct...           │
+└──────────────────────────────┴───────────────────────────────────────────────┘
+ q Quit  d Deploy  c Chat  l Logs  p Pause  r Resume  x Destroy  h History  : cmd
 ```
+
+- **Left:** your deployments, with their status and $/hr. **j** and **k** (or the arrow keys)
+  move between them. Below them: your balance and how fast you are spending it.
+- **Right:** tabs for the selected deployment:
+  - **Overview:** details and cost so far.
+  - **Chat:** replies stream as they are written. Every chat command works here.
+  - **Logs:** the engine log, refreshed every few seconds.
+  - **Output:** the deploy, pause and resume wizards, with live progress.
+- **Keys:** **d** deploys a new model, **c** opens a chat (resuming a paused deployment first),
+  **p** pauses, **r** resumes, **x** destroys (after asking), **h** shows saved conversations,
+  **?** shows every key.
+- **`:` command line:** like vim. For example `:deploy Qwen/Qwen2.5-7B-Instruct --context 8192`,
+  `:destroy NAME`, `:set deploy.idle_timeout_minutes 20`, `:help`.
+- **Quitting** with deployments still billing asks whether to keep them or destroy them all.
+
+Every action is also a command, for scripts and for when you prefer plain output. The old
+arrow-key menu is `summon menu`.
 
 The deploy wizard has four steps:
 
@@ -192,7 +209,8 @@ Every deployment is also an OpenAI-compatible API. `summon tunnel NAME` opens it
 
 | Command | What it does |
 | --- | --- |
-| `summon` | interactive menu |
+| `summon` | the full-screen app |
+| `summon menu` | the simple arrow-key menu |
 | `summon init [--check]` | set up or check credentials |
 | `summon deploy` | the deploy wizard (see the options below) |
 | `summon chat [NAME]` | chat with a running deployment |

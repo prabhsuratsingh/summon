@@ -76,6 +76,9 @@ class FakeVast:
         self.fail_offers: set[int] = set()  # offers whose instance fails on the host
         self._next_id = 5000
 
+    def close(self) -> None:
+        pass
+
     def search_offers(self, query: OfferQuery) -> list[Offer]:
         self.queries.append(query)
         return [o for o in self.offers if o.machine_id not in query.exclude_machine_ids]

@@ -162,7 +162,7 @@ def test_search_filters_and_limits() -> None:
     results = search_models("qwen", api=cast(HfApi, api))
     assert [r.repo_id for r in results] == [
         "Qwen/Qwen2.5-7B-Instruct",
-        "meta-llama/Llama-3.1-8B",  # shown, marked base?
+        "meta-llama/Llama-3.1-8B",  # shown, marked (base)
         "meta-llama/Llama-3.1-8B-Instruct",
         "bartowski/Qwen2.5-7B-Instruct-GGUF",
     ]

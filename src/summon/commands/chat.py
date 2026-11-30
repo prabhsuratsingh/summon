@@ -3,20 +3,15 @@
 from pathlib import Path
 from typing import Annotated
 
-import httpx
 import typer
 from rich.markup import escape
 
 from summon.chat import history
-from summon.chat.launch import run_chat
+from summon.chat.launch import connect, run_chat
 from summon.chat.render import render
 from summon.chat.repl import history_table
-from summon.commands.deploy import reach
-from summon.core import db, secrets
+from summon.core import db
 from summon.core.errors import SummonError
-from summon.deploy import health
-from summon.deploy.remote import Tunnel
-from summon.engines import registry
 from summon.providers.vast.session import client_from_secrets
 from summon.ui import deploy_wizard
 from summon.ui import pause as pause_ui
@@ -73,34 +68,19 @@ def chat(
                     console, prompter, client, running, deploy_wizard.DeployOptions(keep=keep)
                 )
         return
-    api_key = secrets.get_deployment_key(dep.name)
-    if not api_key:
-        raise SummonError(f"No API key stored for {dep.name}")
-    engine = registry.get(dep.engine)
     with client_from_secrets() as client:
         with console.status(f"Connecting to {dep.name}..."):
-            inst, target = reach(client, dep)
-            tunnel = Tunnel(target, dep.remote_port, dep.local_port).open()
-            with httpx.Client(timeout=10.0) as http:
-                ready = health.wait_ready(
-                    http, tunnel.base_url, health_path=engine.health_path, api_key=api_key,
-                    served_name=dep.served_name,
-                )  # fmt: skip
+            conn = connect(client, dep)
         try:
-            if not ready:
-                raise SummonError(
-                    f"{dep.name} is not answering", hint=f"Check: summon logs {dep.name}"
-                )
-            db.update(dep, local_port=tunnel.local_port)
             reason = run_chat(
-                console, client, dep, tunnel, target, api_key,
-                started_at=inst.start_date, math=math, load_id=load,  # type: ignore[arg-type]
+                console, client, dep, conn.tunnel, conn.target, conn.api_key,
+                started_at=conn.started_at, math=math, load_id=load,  # type: ignore[arg-type]
             )  # fmt: skip
         except BaseException:
             deploy_wizard.still_billing_reminder(console, dep)
             raise
         finally:
-            tunnel.close()
+            conn.tunnel.close()
         deploy_wizard.end_of_session(console, client, dep, prompter, keep=keep, reason=reason)
 
 

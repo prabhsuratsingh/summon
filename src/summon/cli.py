@@ -56,16 +56,25 @@ def main(
         ),
     ] = False,
 ) -> None:
-    """Run without a command to open the interactive menu."""
+    """Run without a command to open the full-screen app."""
     if ctx.invoked_subcommand is None:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            # scripts, pipes, CI: no menu to answer
+            # scripts, pipes, CI: no app to drive
             console.print(f"[bold]summon[/] {__version__}")
-            console.print("Not a terminal, so no menu. Commands: [cyan]summon --help[/]")
+            console.print("Not a terminal, so no app. Commands: [cyan]summon --help[/]")
             return
-        from summon.ui import menu
+        from summon.tui.app import run  # Textual loads only when the app opens
 
-        menu.main_menu(console, QuestionaryPrompter())
+        run()
+
+
+@app.command()
+@friendly_errors
+def menu() -> None:
+    """The simple arrow-key menu (instead of the full-screen app)."""
+    from summon.ui import menu as menu_ui
+
+    menu_ui.main_menu(console, QuestionaryPrompter())
 
 
 # --------------------------------------------------------------------------- init

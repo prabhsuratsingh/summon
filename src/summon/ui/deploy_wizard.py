@@ -14,7 +14,6 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 from rich.console import Console
-from rich.live import Live
 from rich.panel import Panel
 from rich.text import Text
 
@@ -45,6 +44,7 @@ from summon.providers.vast.client import OfferUnavailableError, VastClient
 from summon.providers.vast.models import Offer
 from summon.providers.vast.query import OfferQuery
 from summon.ui import model_picker, pause, tables
+from summon.ui.live import live as live_view
 from summon.ui.progress import ProgressView
 from summon.ui.prompts import Aborted, Prompter
 
@@ -762,7 +762,7 @@ def _deploy_attempts(
             console.print(f"\nDeploying [bold]{name}[/] on {offer.gpu_label} (offer {offer.id})")
         assert orch is not None
         try:
-            with Live(view, console=console, refresh_per_second=4, transient=False):
+            with live_view(view, console):
                 if resume:
                     resume = False
                     return orch.resume(dep, spec)
@@ -998,7 +998,10 @@ def run_deploy(
     inspect: InspectFn = inspect_model,
     orchestrator_factory: Callable[..., Orchestrator] = Orchestrator,
     smoke: bool = True,
+    on_ready: Callable[[Running], None] | None = None,
 ) -> None:
+    """The whole wizard. ``on_ready`` replaces the terminal ending (chat, then the destroy
+    question): the full-screen app takes over the running deployment there."""
     settings = config.load()
     if settings.ssh.key_path is None:
         raise SummonError("No SSH key configured", hint="Run `summon init` first.")
@@ -1048,5 +1051,9 @@ def run_deploy(
         console, prompter, client, plan, offer, opts, max_dph,
         orchestrator_factory=orchestrator_factory,
     )  # fmt: skip
-    if running is not None:
-        finish(console, prompter, client, running, opts, smoke=smoke)
+    if running is None:
+        return
+    if on_ready is not None:
+        on_ready(running)
+        return
+    finish(console, prompter, client, running, opts, smoke=smoke)

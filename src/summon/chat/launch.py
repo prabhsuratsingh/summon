@@ -1,5 +1,8 @@
 """Start the REPL against a deployment whose tunnel is already open."""
 
+from dataclasses import dataclass
+
+import httpx
 import httpx2
 from openai import OpenAI
 from rich.console import Console
@@ -7,8 +10,9 @@ from rich.console import Console
 from summon.chat.render import MathMode
 from summon.chat.repl import ChatApp, ChatContext
 from summon.chat.session import ChatSession
-from summon.core import config, db
-from summon.deploy import remote
+from summon.core import config, db, secrets
+from summon.core.errors import SummonError
+from summon.deploy import health, remote
 from summon.deploy.remote import SshTarget, Tunnel
 from summon.engines import registry
 from summon.engines.base import HEARTBEAT_COMMAND, LOG_FILE
@@ -28,6 +32,33 @@ def run_chat(
     load_id: int | None = None,
 ) -> str | None:
     """Run the REPL. Returns why it ended: "idle" (idle timer) or None (the user left)."""
+    app = build_chat(
+        console, client, dep, tunnel, target, api_key, started_at=started_at, math=math
+    )
+    if load_id is not None:
+        conv = app.session.load(load_id)
+        console.print(f"[green]Continuing #{conv.id}[/] {conv.title or ''}")
+        app.replay()
+    try:
+        app.run()
+    finally:
+        app.session.client.close()
+    return app.exit_reason
+
+
+def build_chat(
+    console: Console,
+    client: VastClient,
+    dep: db.Deployment,
+    tunnel: Tunnel,
+    target: SshTarget,
+    api_key: str,
+    *,
+    started_at: float | None,
+    math: MathMode | None = None,
+) -> ChatApp:
+    """The chat session and its commands, wired to this deployment (REPL not started).
+    The full-screen app drives the same object from its chat pane."""
     settings = config.load()
     engine = registry.get(dep.engine)
     openai_client = OpenAI(
@@ -82,12 +113,41 @@ def run_chat(
         on_turn=touch,
     )
     app.mode_banner()
-    if load_id is not None:
-        conv = session.load(load_id)
-        console.print(f"[green]Continuing #{conv.id}[/] {conv.title or ''}")
-        app.replay()
+    return app
+
+
+@dataclass
+class Connection:
+    """An open route to a ready deployment."""
+
+    dep: db.Deployment
+    target: SshTarget
+    tunnel: Tunnel
+    api_key: str
+    started_at: float | None
+
+
+def connect(client: VastClient, dep: db.Deployment) -> Connection:
+    """Reach the instance, open the tunnel and wait until the model answers.
+    The caller closes ``tunnel``."""
+    from summon.commands.deploy import reach  # commands pull in typer
+
+    api_key = secrets.get_deployment_key(dep.name)
+    if not api_key:
+        raise SummonError(f"No API key stored for {dep.name}")
+    engine = registry.get(dep.engine)
+    inst, target = reach(client, dep)
+    tunnel = Tunnel(target, dep.remote_port, dep.local_port).open()
     try:
-        app.run()
-    finally:
-        openai_client.close()
-    return app.exit_reason
+        with httpx.Client(timeout=10.0) as http:
+            ready = health.wait_ready(
+                http, tunnel.base_url, health_path=engine.health_path, api_key=api_key,
+                served_name=dep.served_name,
+            )  # fmt: skip
+        if not ready:
+            raise SummonError(f"{dep.name} is not answering", hint=f"Check: summon logs {dep.name}")
+    except BaseException:
+        tunnel.close()
+        raise
+    db.update(dep, local_port=tunnel.local_port)
+    return Connection(dep, target, tunnel, api_key, inst.start_date)

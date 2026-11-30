@@ -536,6 +536,38 @@ Measured: the engine image start was 21 s on a host that had the image cached an
       - A spare dropping out is now printed with its reason.
       - Image pulls are now estimated at no more than 20 MB/s (`IMAGE_RATE`). The network-only estimate said "~5 min" for pulls that took 11 and 20 min. The 10 GB vLLM image now estimates about 9 min, which errs high on good hosts (the SGLang run above pulled 14.5 GB in 6.5 min).
 
+**Full-screen app (2026-11-30, user request: `summon` opens its own UI, like neovim).** The user chose a full-screen app over an interactive shell.
+
+- **Entry points:** plain `summon` on a TTY opens `summon.tui.app.SummonApp`, built with Textual 8. The questionary menu stays available as `summon menu`, and pipes and CI still get the version line.
+- **Layout:**
+  - Title bar: version, balance, ready count and the running task.
+  - Left: the deployments table (`j`/`k`) and an account panel with balance, burn rate, hours left and summon's spend.
+  - Right: tabs for Overview (`tables.deployment_view`), Chat, Logs (`tail -n 300` over SSH every 4 s while the tab is visible) and Output.
+  - A `:` command line (`tui/commands.py`, argparse) and a footer of key bindings.
+- **No duplicated logic:** the wizards run unchanged in worker threads, through `tui/bridge.py`.
+  - **`TuiPrompter`:** the `Prompter` protocol as modal dialogs (select, confirm, text and secret). The worker blocks until the user answers, and Esc raises `Aborted`.
+  - **`pane_console`:** a rich Console with `force_terminal=True` (colours) and `force_interactive=False` (no spinners or live redraws). Each line goes to the Output pane via `call_from_thread`.
+  - **`summon.ui.live`:** the deploy and resume progress views go through a swappable factory instead of `rich.Live`. The app draws them in the Output pane and refreshes them 4×/s.
+  - **`run_deploy(on_ready=...)`:** replaces the terminal ending (REPL, then the destroy question). The app closes the wizard's tunnel and opens the chat pane.
+- **Chat pane:**
+  - `chat/launch.py` was split into `connect()` (reach, tunnel, wait until ready) and `build_chat()` (session plus `ChatApp`, no REPL). `summon chat` uses the same two pieces.
+  - The pane streams `ChatSession` replies itself (throttled to 20 updates/s) and shows the rendered Markdown and math when a reply ends.
+  - Slash commands go through `ChatApp.handle`, with its console writing into the pane. `/retry` and `/more` use the streaming path, and Ctrl+X stops a reply by raising `KeyboardInterrupt` from the event callback, which the session already handles.
+  - `ChatApp.tick` keeps the idle timer, balance and watchdog heartbeat. Idle → `end_of_session(reason="idle")`, which destroys or pauses as configured.
+- **Safety:**
+  - One task at a time: deploy, pause, resume, destroy and init.
+  - Destroy asks first, defaults to No and checks the `summon:` label.
+  - Quitting with deployments that still have an instance (paused ones included) offers keep / destroy all / cancel. Quitting during a task asks first, since anything already rented keeps billing.
+  - Errors in tasks are printed in the Output pane, and the app never crashes from them.
+  - Background refresh: DB every 2 s, Vast reconcile and account every 30 s.
+- **First run:** with no Vast key, the app starts the init wizard in dialogs.
+- **Bug caught by mypy:** `self.task` would have shadowed Textual's internal `MessagePump._task` attribute (renamed to `busy_task`).
+- **Tests:** `tests/test_tui.py` drives the app with Textual's pilot. It covers the sidebar, j/k, the command line, help, `:set`, wizard dialogs (select, confirm, cancel), one task at a time, destroy confirmation, the quit flows, and chat streaming with commands and `/exit`.
+- **Live check:** a headless run against the real account loaded the balance and spend through the background refresh.
+- **Not yet done by hand:**
+  - A full deploy → chat → destroy cycle in a real terminal.
+  - Windows Terminal rendering of every pane.
+
 Suggested first test model: `Qwen/Qwen2.5-0.5B-Instruct` (≈1 GB, ungated, runs on any GPU) — fast cycles, cents per test.
 
 ---

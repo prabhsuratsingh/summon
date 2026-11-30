@@ -13,7 +13,6 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from rich.console import Console
-from rich.live import Live
 
 from summon import billing
 from summon.core import config, db, secrets
@@ -23,6 +22,7 @@ from summon.deploy.orchestrator import DeployError, Orchestrator, Running, Timeo
 from summon.engines import registry
 from summon.engines.base import ENGINE_RESTART_COMMAND, DeploySpec, Phase
 from summon.providers.vast.client import VastClient
+from summon.ui.live import live as live_view
 from summon.ui.progress import ProgressView
 from summon.ui.prompts import Aborted, Prompter
 
@@ -164,7 +164,7 @@ def resume_deployment(
     )
     console.print(f"\nResuming [bold]{dep.name}[/] on {dep.gpu_name or 'its GPU'}")
     try:
-        with Live(view, console=console, refresh_per_second=4, transient=False):
+        with live_view(view, console):
             view.update(Phase.PULLING_IMAGE, "waiting for the GPU")
             _wait_until_starting(client, dep, sleep=sleep, clock=clock)
             inst = orch.wait_instance(dep)

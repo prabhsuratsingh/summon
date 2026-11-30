@@ -80,7 +80,13 @@ def pick_model(
                 continue
             choices = [(tables.model_choice_label(s), s.repo_id) for s in results]
             choices.append(("<- Search again", _AGAIN))
-            picked = prompter.select("Pick a model:", choices)
+            message = "Pick a model:"
+            if any(s.likely_base for s in results):
+                message += (
+                    "   (base) = probably a base model: it continues text rather than chats; "
+                    "its Instruct version chats better"
+                )
+            picked = prompter.select(message, choices)
             repo_id = None if picked == _AGAIN else picked
         if repo_id is None:
             continue
