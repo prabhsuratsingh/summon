@@ -497,6 +497,30 @@ Measured: the engine image start was 21 s on a host that had the image cached an
   - **Why:** huggingface.co is often unreachable from China, and the ranking had put a Chinese host first for Mistral-7B.
   - **How:** the search sends `geolocation: {notin: [...]}`, which Vast honours (checked live: 16 of 200 offers were CN before, 0 after). It applies to the wizard and to `gpus search`.
   - **Overrides:** an explicit `--country` replaces the exclusion. `summon config set deploy.exclude_countries off` turns it off, and a comma-separated value sets the list.
+- **Base models (2026-11-29, user request: make them useful through summon).**
+  - **Problem:** base models are trained to continue text. Most have no chat template, so vLLM's chat API returns 400 ("default chat template is no longer allowed"), while llama.cpp and Ollama improvise a format the model never learned. Even with a template (Qwen2.5 and Llama-3 base ship one), replies tend to run on.
+  - **Pre-rent check:** `inspect` sets `chat_template` from `chat_template.jinja`/`.json`, the `chat_template` key in `tokenizer_config.json` (safetensors), or the HF API's GGUF metadata. It is None when unreadable (gated without access). `looks_base` reuses the instruct-name/`conversational`-tag check.
+  - **Live checks:**
+    - No template: Mistral-7B-v0.1 and Pythia-1b (safetensors), TheBloke/Mistral-7B-v0.1-GGUF.
+    - Template present: Qwen2.5-0.5B (base), Llama-3-8B base GGUF.
+  - **Wizard:** when there is no template, or it looks like a base model, it says so and looks for the instruct sibling with `instruct_candidates()`. It offers the sibling as the recommended choice; with `--yes` it only prints it. GGUF switches keep the same quantization. `models info` gains a "Chat" row.
+  - **Instruct name rules:** `-pt` → `-it`, `-Base` → stripped or `-Instruct`, `-vX` → `-Instruct-vX`, otherwise `-Instruct`/`-it`/`-Chat`. A `-GGUF` suffix is kept.
+  - **Instruct lookup, live:** Mistral-7B-v0.1 → Mistral-7B-Instruct-v0.1, gemma-3-1b-pt → gemma-3-1b-it, Qwen3-8B-Base → Qwen3-8B, Qwen2.5-7B → Qwen2.5-7B-Instruct. Pythia has none.
+  - **Chat modes** (`chat/session.py`):
+    - **chat:** the server's chat API, as before.
+    - **transcript:** the plain completion API with a script: preamble (or the `/system` prompt), two example exchanges, then `User:`/`Assistant:` turns ending in `Assistant:`. It stops at `\nUser:`/`\nAssistant:`.
+    - **complete:** raw text continuation. `/more` continues the last reply in transcript and complete modes, and `/stop` adds stop sequences (OpenAI's limit is 4).
+    - **Base-model defaults:** leaving chat mode sets temperature to at most 0.6 and `frequency_penalty` to 0.3 (standard OpenAI field, accepted by all four engines). Returning to chat mode resets the penalty.
+  - **Recording the mode:** the deployment stores `chat_mode` (DB migration 6). It is "transcript" only when the check found no template. The chat starts in that mode with an explanation, and the `--yes` smoke test uses the completion API too.
+  - **Runtime fallback:** a 400 on the chat API that mentions a chat template switches the session to transcript mode, prints a note and retries the turn. This covers unknown (gated) templates and older deployments.
+  - **Live (EleutherAI/pythia-1b, no chat template, vLLM, RTX 3060, about $0.02):**
+    - **Smoke test:** the transcript test message replied and stopped at the next turn.
+    - **Transcript:** "Paris", then "Berlin" (from context), at temperature 0.6 with penalty 0.3.
+    - **Fallback:** a chat-mode session got vLLM's 400, switched to transcript mode, printed the note and answered.
+    - **Complete:** it continued the text, and `/more` kept going.
+  - **Fixes from this run:**
+    - Transcript replies are trimmed of the newline the stop sequence leaves.
+    - The slow-download warning waits until 200 MB or 5% of the weights have arrived. It had fired at the start, "0.0 / 2.1 GB · ~17.2 h left", while the downloader fetched small files.
 - **Racing hosts** (`--race N`, `deploy.race_hosts`, default 1, at most 3):
   - **Setup:** `Orchestrator.race` rents the next-best offers on other machines alongside the chosen one, with the same label and onstart.
   - **Winner:** the first instance that is running with SSH. The others are destroyed straight away, and in a `finally`, so this also covers errors and Ctrl+C.
@@ -565,4 +589,10 @@ summon = "summon.cli:app"
 - Expose the tunnelled endpoint for other local tools (`summon serve-local` → print `OPENAI_BASE_URL`).
 - Other providers (RunPod, Lambda) behind the same `providers/` interface.
 - Persistent volume to cache weights between deployments.
-- LoRA adapters, embeddings models, vision models.
+- **Serve your own fine-tunes as LoRA adapters** (the main reason to pick a base model):
+  - Deploy a base model with one or more adapters (Hugging Face repos or local folders uploaded over SSH). vLLM supports this with `--enable-lora --lora-modules name=path`, and SGLang with `--lora-paths`.
+  - Each adapter appears as its own model name on the API.
+  - In chat, `/adapter <name>` switches between them, with no restart.
+  - Sizing has to add adapter memory and `--max-lora-rank`.
+  - Deploying a fully merged fine-tune already works today, like any other repo.
+- Embeddings models, vision models.

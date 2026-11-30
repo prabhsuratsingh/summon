@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 GB = 1_000_000_000  # Hugging Face shows decimal GB
 _GROWTH_BYTES = 1_000_000  # less than this between checks is "no progress"
 _DONE_FRACTION = 0.98  # metadata and rounding: close enough to the expected total
+_SETTLED_BYTES = 200_000_000  # judge the speed only after this much (or 5%) has arrived
+_SETTLED_FRACTION = 0.05
 
 
 def _gb(n: float) -> str:
@@ -65,6 +67,14 @@ class DownloadTracker:
     @property
     def done(self) -> bool:
         return self.expected is not None and 0 < self.expected * _DONE_FRACTION <= self.current
+
+    @property
+    def settled(self) -> bool:
+        """Enough has arrived for the speed to mean something. The first seconds fetch
+        small files and set up connections: seen live (Pythia-1b, 2.1 GB) as "0 MB/s,
+        ~17 h left" right before the weights came in at full speed."""
+        floor = min(_SETTLED_BYTES, (self.expected or 0) * _SETTLED_FRACTION) or _SETTLED_BYTES
+        return self.current >= floor
 
     @property
     def eta_s(self) -> float | None:

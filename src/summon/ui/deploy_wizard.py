@@ -5,10 +5,11 @@ interrupted deploy asks before leaving an instance running, and only the instanc
 deploy created is ever destroyed.
 """
 
+import contextlib
 import math
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -33,7 +34,13 @@ from summon.deploy.orchestrator import (
 from summon.engines import registry
 from summon.engines.base import Compat, DeploySpec, Engine, Phase
 from summon.hub import client as hub_client
-from summon.hub.inspect import Access, GgufVariant, ModelDetails, inspect_model
+from summon.hub.inspect import (
+    Access,
+    GgufVariant,
+    ModelDetails,
+    inspect_model,
+    instruct_candidates,
+)
 from summon.providers.vast.client import OfferUnavailableError, VastClient
 from summon.providers.vast.models import Offer
 from summon.providers.vast.query import OfferQuery
@@ -138,6 +145,74 @@ def select_variant(
         assert default is not None
         return default
     return model_picker.choose_variant(prompter, details)
+
+
+ExistsFn = Callable[[str], bool]
+
+
+def find_instruct_version(repo_id: str, exists: ExistsFn) -> str | None:
+    """The chat-tuned sibling of a base model, if one of the usual names exists."""
+    for candidate in instruct_candidates(repo_id)[:4]:
+        if exists(candidate):
+            return candidate
+    return None
+
+
+def check_chat_support(
+    console: Console,
+    prompter: Prompter,
+    details: ModelDetails,
+    variant: GgufVariant | None,
+    opts: DeployOptions,
+    inspect: InspectFn = inspect_model,
+    exists: ExistsFn | None = None,
+) -> tuple[ModelDetails, GgufVariant | None]:
+    """Before anything is rented: will this model work as a chatbot? Base models are
+    flagged, and the instruct version is offered when there is one."""
+    if details.chat_template is not False and not details.looks_base:
+        return details, variant
+    with console.status("Looking for a chat-tuned version..."):
+        instruct = find_instruct_version(details.repo_id, exists or hub_client.repo_exists)
+    if details.chat_template is False:
+        console.print(
+            f"[yellow]No chat template:[/] {details.repo_id} looks like a base model (trained to "
+            "continue text, not to chat). summon will chat with it in transcript mode: the "
+            "conversation is sent as a script and the model writes the assistant's lines. "
+            "That works, best on 7B+ models, but an instruct version chats much better."
+        )
+    else:
+        console.print(
+            f"[yellow]Possibly a base model:[/] {details.repo_id} has a chat template, but "
+            "nothing in its name or tags says it was chat-tuned. If replies ramble or run on, "
+            "try /mode transcript in the chat."
+        )
+    if instruct is None:
+        return details, variant
+    if opts.yes:
+        console.print(f"Instruct version: [bold]{instruct}[/] (deploy it with -m {instruct})")
+        return details, variant
+    choice = prompter.select(
+        "Which model?",
+        [
+            (f"{instruct}  (instruct version, recommended for chat)", "instruct"),
+            (f"{details.repo_id}  (base model)", "base"),
+        ],
+        default="instruct",
+    )
+    if choice != "instruct":
+        return details, variant
+    with console.status(f"Inspecting {instruct}..."):
+        new = load_model(instruct, inspect)
+    new_variant = None
+    if new.fmt == "gguf":
+        if variant is not None:
+            with contextlib.suppress(SummonError):
+                new_variant = new.variant(variant.label)
+        if new_variant is None:
+            new_variant = select_variant(prompter, new, replace(opts, variant=None))
+    suffix = f" {new_variant.label}" if new_variant else ""
+    console.print(f"Model: [bold]{new.repo_id}[/]{suffix}")
+    return new, new_variant
 
 
 def _verdict(engine: Engine, details: ModelDetails, variant: GgufVariant | None) -> Compat:
@@ -613,6 +688,7 @@ def deploy(
             status=Phase.CREATING.value,
             created_at=db.now(),
             interruptible=opts.interruptible,
+            chat_mode=plan.details.chat_mode,
         )
     )
     secrets.put_deployment_key(name, api_key)
@@ -782,7 +858,10 @@ def finish(
     try:
         if opts.yes:
             if smoke:
-                _smoke(console, tunnel.base_url, api_key, dep.served_name, transport)
+                _smoke(
+                    console, tunnel.base_url, api_key, dep.served_name, transport,
+                    transcript=dep.chat_mode == "transcript",
+                )  # fmt: skip
             console.print(endpoint_panel(tunnel.base_url, api_key, dep.served_name))
         else:
             from summon.chat.launch import run_chat  # the REPL pulls in prompt_toolkit
@@ -827,11 +906,14 @@ def _smoke(
     api_key: str,
     served_name: str,
     transport: httpx.BaseTransport | None,
+    transcript: bool = False,
 ) -> None:
     with console.status("Sending a test message..."):
         try:
             with httpx.Client(timeout=120.0, transport=transport) as http:
-                result = health.smoke_test(http, base_url, api_key=api_key, served_name=served_name)
+                result = health.smoke_test(
+                    http, base_url, api_key=api_key, served_name=served_name, transcript=transcript
+                )
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             console.print(f"[yellow]Test message failed:[/] {exc}")
             return
@@ -935,6 +1017,8 @@ def run_deploy(
         details, variant = selection.details, selection.variant
         if opts.variant and details.fmt == "gguf":
             variant = details.variant(opts.variant)
+
+    details, variant = check_chat_support(console, prompter, details, variant, opts, inspect)
 
     console.rule("Step 2/4  Engine")
     engine = choose_engine(console, prompter, details, opts, variant)

@@ -79,6 +79,9 @@ _MIGRATIONS: tuple[str, ...] = (
     ALTER TABLE deployments ADD COLUMN running_since TEXT;
     ALTER TABLE deployments ADD COLUMN paused_at TEXT;
     """,
+    """
+    ALTER TABLE deployments ADD COLUMN chat_mode TEXT NOT NULL DEFAULT 'chat';
+    """,
 )
 
 
@@ -115,6 +118,7 @@ class Deployment:
     # current stretch runs from ``running_since`` (set on resume) or ``paused_at``.
     running_since: str | None = None
     paused_at: str | None = None
+    chat_mode: str = "chat"  # "transcript" for models without a chat template (base models)
     id: int | None = None
 
     @property

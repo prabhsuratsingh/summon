@@ -4,6 +4,15 @@ The full history is sent each turn (engines are stateless; vLLM's prefix cache m
 resending cheap). Replies stream; Ctrl+C stops a reply and keeps what arrived.
 Reasoning models' thinking (``<think>`` tags or a ``reasoning_content`` field) is
 reported separately and not sent back in later turns.
+
+Three modes:
+
+* ``chat``: the chat API; the server formats turns with the model's chat template.
+* ``transcript``: for base models (no chat template). The conversation is written out as
+  a script - a preamble, two example exchanges, then "User: ... / Assistant:" - and sent
+  to the plain completion API, which continues it; generation stops at the next "User:".
+* ``complete``: raw text completion. Each message is a new document the model continues;
+  ``continue_last`` (``/more``) keeps writing the last one.
 """
 
 import time
@@ -23,6 +32,52 @@ MIN_REPLY_TOKENS = 64
 
 EventKind = Literal["text", "think"]
 OnEvent = Callable[[EventKind, str], None]
+ChatMode = Literal["chat", "transcript", "complete"]
+MODES: tuple[ChatMode, ...] = ("chat", "transcript", "complete")
+
+# Base models loop and wander more than chat models: a little cooler, and penalise
+# repeating tokens. Applied when a session switches to transcript or complete mode.
+BASE_TEMPERATURE = 0.6
+BASE_FREQUENCY_PENALTY = 0.3
+
+TRANSCRIPT_PREAMBLE = (
+    "The following is a conversation between a curious user and a helpful, knowledgeable "
+    "assistant. The assistant answers clearly and accurately, and writes math in LaTeX."
+)
+# Examples set the format and the tone; base models copy what they see.
+TRANSCRIPT_EXAMPLES = (
+    (
+        "Hi! What can you help me with?",
+        "Hello! I can answer questions, explain ideas, help with writing or code, and work "
+        "through problems step by step. What would you like to talk about?",
+    ),
+    ("What is the capital of Australia?", "The capital of Australia is Canberra."),
+)
+USER, ASSISTANT = "User:", "Assistant:"
+TRANSCRIPT_STOPS = ("\nUser:", "\nAssistant:")
+MAX_STOPS = 4  # the OpenAI API's limit, which some engines enforce
+
+
+def build_transcript(
+    system_prompt: str | None, turns: list[dict[str, str]], open_reply: bool = True
+) -> str:
+    """A conversation as a script for a base model: preamble, example exchanges, then the
+    turns. With ``open_reply`` it ends with "Assistant:" for the next reply; otherwise the
+    last reply is left open to be continued."""
+    parts = [(system_prompt or "").strip() or TRANSCRIPT_PREAMBLE]
+    for user, reply in TRANSCRIPT_EXAMPLES:
+        parts.append(f"{USER} {user}\n{ASSISTANT} {reply}")
+    for m in turns:
+        if m["role"] == "user":
+            parts.append(f"{USER} {m['content'].strip()}")
+        elif m["role"] == "assistant" and len(parts) > 1:
+            parts[-1] += f"\n{ASSISTANT} {m['content'].strip()}"
+    prompt = "\n\n".join(parts)
+    return prompt + f"\n{ASSISTANT}" if open_reply else prompt
+
+
+class NoChatTemplateError(ServiceError):
+    """The server cannot use the chat API: the model has no chat template."""
 
 
 @dataclass
@@ -112,11 +167,29 @@ class ChatSession:
     messages: list[dict[str, str]] = field(default_factory=list)
     conversation_id: int | None = None
     last: TurnStats | None = None
+    mode: ChatMode = "chat"
+    stop: list[str] = field(default_factory=list)  # extra stop sequences (/stop)
+    frequency_penalty: float = 0.0
+    on_notice: Callable[[str], None] | None = None  # e.g. "switched to transcript mode"
     _tokens_in_context: int = 0  # prompt + completion of the last turn, from the server
 
     def __post_init__(self) -> None:
         if not self.messages:
             self.reset(self.system_prompt)
+        if self.mode != "chat":
+            self.set_mode(self.mode, force=True)
+
+    def set_mode(self, mode: ChatMode, *, force: bool = False) -> None:
+        """Switch modes. Leaving chat mode applies the base-model sampling defaults."""
+        if mode not in MODES:
+            raise ServiceError(f"Unknown mode '{mode}'", hint="Use chat, transcript or complete.")
+        was = self.mode
+        self.mode = mode
+        if mode != "chat" and (was == "chat" or force):
+            self.temperature = min(self.temperature, BASE_TEMPERATURE)
+            self.frequency_penalty = BASE_FREQUENCY_PENALTY
+        elif mode == "chat" and was != "chat":
+            self.frequency_penalty = 0.0
 
     # ----------------------------------------------------------------------- state
 
@@ -186,9 +259,30 @@ class ChatSession:
 
     # ----------------------------------------------------------------------- turns
 
+    # ----------------------------------------------------------------------- prompts
+
+    def transcript_prompt(self, open_reply: bool = True) -> str:
+        """This conversation as a script (see :func:`build_transcript`)."""
+        return build_transcript(self.system_prompt, self.messages, open_reply)
+
+    def _stops(self) -> list[str]:
+        base = list(TRANSCRIPT_STOPS) if self.mode == "transcript" else []
+        return [*self.stop, *base][:MAX_STOPS]
+
+    def _prompt(self, text: str) -> str | None:
+        """What to send to the completion API for this turn (None: use the chat API)."""
+        if self.mode == "transcript":
+            return self.transcript_prompt()
+        if self.mode == "complete":
+            return text
+        return None
+
+    # ----------------------------------------------------------------------- turns
+
     def send(self, text: str, on_event: OnEvent) -> TurnStats:
         """Send a user message and stream the reply into ``on_event``."""
-        room = self.context - self.estimated_tokens(text)
+        used = int(len(text) / CHARS_PER_TOKEN) if self.mode == "complete" else None
+        room = self.context - (used if used is not None else self.estimated_tokens(text))
         if room < MIN_REPLY_TOKENS:
             raise ServiceError(
                 "The conversation is too long for this model's context",
@@ -197,17 +291,59 @@ class ChatSession:
         self.messages.append({"role": "user", "content": text})
         self._save("user", text)
         try:
-            stats, reply = self._stream(min(self.max_tokens, room), on_event)
+            try:
+                stats, reply = self._stream(
+                    min(self.max_tokens, room), on_event, self._prompt(text)
+                )
+            except NoChatTemplateError:
+                # Seen with vLLM: base models without a template get a 400 on the chat API.
+                self.set_mode("transcript")
+                if self.on_notice:
+                    self.on_notice(
+                        "This model has no chat template, so summon switched to transcript "
+                        "mode (the conversation is sent as a script). /mode chat switches back."
+                    )
+                stats, reply = self._stream(
+                    min(self.max_tokens, room), on_event, self._prompt(text)
+                )
         except BaseException:
             if self.messages and self.messages[-1]["role"] == "user":
                 self.messages.pop()  # nothing came back; let the user retry cleanly
             raise
+        if self.mode == "transcript":
+            reply = reply.rstrip()  # the stop sequence leaves the newline before "User:"
         if reply or stats.interrupted:
             self.messages.append({"role": "assistant", "content": reply})
             self._save("assistant", reply, stats)
         self.last = stats
         if stats.prompt_tokens is not None:
             self._tokens_in_context = stats.prompt_tokens + (stats.completion_tokens or 0)
+        return stats
+
+    def continue_last(self, on_event: OnEvent) -> TurnStats:
+        """Keep writing the last reply (``/more``): transcript and complete modes."""
+        if self.mode == "chat":
+            raise ServiceError(
+                "/more works in transcript and complete modes",
+                hint="In chat mode, ask the model to go on.",
+            )
+        if len(self.messages) < 3 or self.messages[-1]["role"] != "assistant":
+            raise ServiceError("Nothing to continue yet")
+        last = self.messages[-1]
+        if self.mode == "complete":
+            prompt = self.messages[-2]["content"] + last["content"]
+            used = int(len(prompt) / CHARS_PER_TOKEN)
+        else:
+            prompt = self.transcript_prompt(open_reply=False)
+            used = self.estimated_tokens()
+        room = self.context - used
+        if room < MIN_REPLY_TOKENS:
+            raise ServiceError("No room left in the context to continue", hint="Use /new.")
+        stats, more = self._stream(min(self.max_tokens, room), on_event, prompt, lstrip=False)
+        last["content"] += more
+        if more:
+            self._save("assistant", more, stats)
+        self.last = stats
         return stats
 
     def retry(self, on_event: OnEvent) -> TurnStats:
@@ -218,47 +354,74 @@ class ChatSession:
         user = self.messages.pop()
         return self.send(user["content"], on_event)
 
-    def _stream(self, max_tokens: int, on_event: OnEvent) -> tuple[TurnStats, str]:
+    def _stream(
+        self, max_tokens: int, on_event: OnEvent, prompt: str | None = None, lstrip: bool = True
+    ) -> tuple[TurnStats, str]:
+        """Stream a reply: the chat API, or the completion API when ``prompt`` is given."""
         stats = TurnStats()
         splitter = ThinkSplitter()
         reply: list[str] = []
         started = time.monotonic()
 
         def emit(kind: EventKind, chunk: str) -> None:
+            if kind == "text" and lstrip and self.mode == "transcript" and not reply:
+                chunk = chunk.lstrip()  # "Assistant:" is followed by a space
+                if not chunk:
+                    return
             if stats.ttft_s is None:
                 stats.ttft_s = time.monotonic() - started
             if kind == "text":
                 reply.append(chunk)
             on_event(kind, chunk)
 
+        common: dict[str, Any] = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if self.frequency_penalty:
+            common["frequency_penalty"] = self.frequency_penalty
+        stops = self._stops() if prompt is not None else self.stop[:MAX_STOPS]
+        if stops:
+            common["stop"] = stops
+        api: Any = self.client.chat.completions if prompt is None else self.client.completions
+        if prompt is None:
+            common["messages"] = self.messages
+        else:
+            common["prompt"] = prompt
         try:
-            stream: Any = self.client.chat.completions.create(  # type: ignore[call-overload]
-                model=self.model,
-                messages=self.messages,
-                temperature=self.temperature,
-                max_tokens=max_tokens,
-                stream=True,
-                stream_options={"include_usage": True},
-            )
+            stream: Any = api.create(**common)
         except openai.APIConnectionError as exc:
             raise ServiceError("Lost the connection to the model", hint=str(exc)) from exc
         except openai.APIStatusError as exc:
-            raise ServiceError(
-                f"The model server returned {exc.status_code}", hint=_detail(exc)
-            ) from exc
+            detail = _detail(exc)
+            if (
+                prompt is None
+                and exc.status_code == 400
+                and "chat template" in detail.lower().replace("_", " ")
+            ):
+                raise NoChatTemplateError("The model has no chat template", hint=detail) from exc
+            raise ServiceError(f"The model server returned {exc.status_code}", hint=detail) from exc
         try:
             for chunk in stream:
                 if chunk.usage is not None:
                     stats.prompt_tokens = chunk.usage.prompt_tokens
                     stats.completion_tokens = chunk.usage.completion_tokens
                 for choice in chunk.choices or []:
-                    delta = choice.delta
-                    reasoning = _reasoning(delta)
-                    if reasoning:
-                        emit("think", reasoning)
-                    if delta.content:
-                        for kind, part in splitter.feed(delta.content):
-                            emit(kind, part)
+                    if prompt is not None:  # completion API: plain text
+                        if choice.text:
+                            for kind, part in splitter.feed(choice.text):
+                                emit(kind, part)
+                    else:
+                        delta = choice.delta
+                        reasoning = _reasoning(delta)
+                        if reasoning:
+                            emit("think", reasoning)
+                        if delta.content:
+                            for kind, part in splitter.feed(delta.content):
+                                emit(kind, part)
                     if choice.finish_reason:
                         stats.finish_reason = choice.finish_reason
             for kind, part in splitter.flush():

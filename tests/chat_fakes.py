@@ -38,6 +38,27 @@ def sse(
     return ("".join(lines) + "data: [DONE]\n\n").encode()
 
 
+def completion_sse(chunks: list[str], usage: tuple[int, int] = (40, 5)) -> bytes:
+    """An SSE body from the plain completion API (``choices[].text``)."""
+    base = {"id": "c1", "object": "text_completion", "created": 0, "model": "m"}
+    events: list[dict[str, Any]] = [
+        {"choices": [{"index": 0, "text": c, "finish_reason": None}]} for c in chunks
+    ]
+    events.append({"choices": [{"index": 0, "text": "", "finish_reason": "stop"}]})
+    events.append(
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": usage[0],
+                "completion_tokens": usage[1],
+                "total_tokens": sum(usage),
+            },
+        }
+    )
+    lines = [f"data: {json.dumps({**base, **e})}\n\n" for e in events]
+    return ("".join(lines) + "data: [DONE]\n\n").encode()
+
+
 class FakeServer:
     """Replies with scripted SSE bodies; records each request's JSON."""
 
@@ -46,10 +67,12 @@ class FakeServer:
     ) -> None:
         self.replies = list(replies)
         self.requests: list[dict[str, Any]] = []
+        self.paths: list[str] = []  # /v1/chat/completions or /v1/completions
 
     def handler(self, request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
         self.requests.append(body)
+        self.paths.append(request.url.path)
         reply = self.replies.pop(0)
         if callable(reply):
             return reply(body)

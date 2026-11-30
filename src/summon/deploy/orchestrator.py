@@ -554,7 +554,9 @@ class Orchestrator:
     def _warn_if_slow(self, dep: db.Deployment, download: DownloadTracker) -> bool:
         """Warn once the time left exceeds ``slow_download_s``; True when warned."""
         eta = download.eta_s
-        if eta is None or download.measured_s < 60 or eta <= self.t.slow_download_s:
+        if eta is None or not download.settled or download.measured_s < 60:
+            return False
+        if eta <= self.t.slow_download_s:
             return False
         cost = f", about ${dep.dph * eta / 3600:.2f} more" if dep.dph else ""
         self.warn(

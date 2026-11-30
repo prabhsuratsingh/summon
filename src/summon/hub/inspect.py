@@ -1,6 +1,7 @@
 """Detailed model inspection: exact weight sizes, architecture, GGUF variants, access."""
 
 import json
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -16,6 +17,7 @@ from summon.hub.formats import (
     Format,
     detect_quant,
     gguf_label,
+    is_instruct,
     suggested_engines,
     unsupported_reason,
 )
@@ -59,6 +61,16 @@ class ModelDetails:
     # (as glob patterns), with their total size. See duplicate_weights().
     skip_patterns: list[str] = field(default_factory=list)
     skip_bytes: int = 0
+    # Does the repo ship a chat template? None = could not tell (e.g. gated, no access).
+    # Without one, the engines' chat API fails or improvises; summon then chats by
+    # transcript over the completion API (chat/session.py).
+    chat_template: bool | None = None
+    looks_base: bool = False  # no sign of chat tuning in the name or tags
+
+    @property
+    def chat_mode(self) -> str:
+        """How summon's chat talks to it: "transcript" only when there surely is no template."""
+        return "transcript" if self.chat_template is False else "chat"
 
     @property
     def engines(self) -> list[str]:
@@ -116,7 +128,54 @@ def fetch_config(
     repo_id: str, hf_token: str | None, http: httpx.Client | None = None
 ) -> dict[str, Any] | None:
     """``config.json`` straight over HTTP (no cache writes). None if missing or not accessible."""
-    url = f"{client.HF_ENDPOINT}/{repo_id}/resolve/main/config.json"
+    return fetch_json(repo_id, "config.json", hf_token, http)
+
+
+def has_chat_template(
+    repo_id: str, files: list[str], hf_token: str | None, http: httpx.Client | None = None
+) -> bool | None:
+    """From ``chat_template.jinja``/``.json`` or ``tokenizer_config.json``; None if unreadable."""
+    if any(f in ("chat_template.jinja", "chat_template.json") for f in files):
+        return True
+    if "tokenizer_config.json" not in files:
+        return None
+    tok = fetch_json(repo_id, "tokenizer_config.json", hf_token, http)
+    return None if tok is None else bool(tok.get("chat_template"))
+
+
+def instruct_candidates(repo_id: str) -> list[str]:
+    """Likely names of the chat-tuned sibling of a base model, most likely first:
+    ``gemma-3-1b-pt`` -> ``gemma-3-1b-it``, ``Qwen3-8B-Base`` -> ``Qwen3-8B``,
+    ``Mistral-7B-v0.1`` -> ``Mistral-7B-Instruct-v0.1``, ``Qwen2.5-7B`` -> ``Qwen2.5-7B-Instruct``.
+    A ``-GGUF`` suffix is kept."""
+    org, _, name = repo_id.rpartition("/")
+    gguf = ""
+    if name.lower().endswith("-gguf"):
+        name, gguf = name[:-5], name[-5:]
+    out: list[str] = []
+    low = name.lower()
+    if low.endswith("-pt"):
+        out.append(f"{name[:-3]}-it")
+    if low.endswith("-base"):
+        out += [name[:-5], f"{name[:-5]}-Instruct"]
+    version = re.match(r"^(.*)-(v\d[\w.]*)$", name)
+    if version:
+        out.append(f"{version.group(1)}-Instruct-{version.group(2)}")
+    if not out:  # no naming scheme recognised: the common suffixes
+        out += [f"{name}-Instruct", f"{name}-it", f"{name}-Chat"]
+    seen: list[str] = []
+    for cand in out:
+        full = f"{org}/{cand}{gguf}" if org else f"{cand}{gguf}"
+        if full != repo_id and full not in seen:
+            seen.append(full)
+    return seen
+
+
+def fetch_json(
+    repo_id: str, filename: str, hf_token: str | None, http: httpx.Client | None = None
+) -> dict[str, Any] | None:
+    """A JSON file from the repo straight over HTTP. None if missing or not accessible."""
+    url = f"{client.HF_ENDPOINT}/{repo_id}/resolve/main/{filename}"
     headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else {}
     owns = http is None
     session = http or httpx.Client(timeout=20.0, follow_redirects=True)
@@ -259,6 +318,11 @@ def inspect_model(
         weights = safetensors_weight_bytes(files)
         gguf_ctx = None
     skip_patterns, skip_bytes = duplicate_weights(files) if fmt == "safetensors" else ([], 0)
+    chat_template: bool | None = None
+    if fmt == "gguf":
+        chat_template = bool((info.gguf or {}).get("chat_template"))
+    elif fmt == "safetensors" and access is Access.OK:
+        chat_template = has_chat_template(repo_id, [n for n, _ in files], hf_token, http)
 
     # Architecture: this repo's config.json, else the base model's (GGUF repos rarely ship one).
     arch, arch_source = None, None
@@ -290,4 +354,6 @@ def inspect_model(
         unsupported=unsupported,
         skip_patterns=skip_patterns,
         skip_bytes=skip_bytes,
+        chat_template=chat_template,
+        looks_base=not is_instruct(repo_id, tags),
     )

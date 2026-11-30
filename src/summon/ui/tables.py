@@ -141,6 +141,16 @@ def vram_table(
     return table
 
 
+def _chat_text(d: ModelDetails) -> str:
+    if d.chat_template is False:
+        return "[yellow]no chat template[/]: base model; summon chats in transcript mode"
+    if d.chat_template is None:
+        return "[dim]chat template unknown (no access to the tokenizer config)[/]"
+    if d.looks_base:
+        return "chat template present, but it may be a base model"
+    return "chat template present"
+
+
 def details_view(d: ModelDetails, variant: GgufVariant | None = None) -> RenderableType:
     info = Table.grid(padding=(0, 2))
     info.add_column(style="bold")
@@ -166,6 +176,7 @@ def details_view(d: ModelDetails, variant: GgufVariant | None = None) -> Rendera
     info.add_row("Access", _access_text(d))
     if d.engines:
         info.add_row("Engines", ", ".join(ENGINE_NAMES[e] for e in d.engines))
+    info.add_row("Chat", _chat_text(d))
 
     parts: list[RenderableType] = [info]
     if d.fmt == "safetensors" and d.weights_bytes:

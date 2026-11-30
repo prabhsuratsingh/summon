@@ -354,3 +354,15 @@ def test_hf_engines_download_in_high_performance_mode() -> None:
     spec = DeploySpec(**{**SPEC.__dict__})
     for name in ("vllm", "sglang"):
         assert "export HF_XET_HIGH_PERFORMANCE=1" in registry.get(name).onstart(spec)
+
+
+def test_no_slow_warning_before_the_download_really_starts() -> None:
+    from summon.deploy.download import DownloadTracker
+
+    t = DownloadTracker(expected=2_100_000_000, stall_s=600)
+    t.add(0, 1_000_000)
+    t.add(70, 3_000_000)  # small files first: ~30 KB/s, "~17 h left"
+    assert t.eta_s is not None and t.eta_s > 3600 and not t.settled
+    t.add(80, 120_000_000)
+    assert t.settled  # 5% of 2.1 GB
+    assert DownloadTracker(expected=None, stall_s=600).settled is False

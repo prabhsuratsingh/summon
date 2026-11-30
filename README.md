@@ -156,6 +156,8 @@ LaTeX math is shown as Unicode (`∫₀³ x² dx = 9`). Conversations are saved 
 | `/system <text>` | set the system prompt |
 | `/temp <0-2>`, `/max <n>` | temperature and maximum tokens per reply |
 | `/retry`, `/compact` | regenerate the last reply; drop old turns to free context |
+| `/mode chat\|transcript\|complete` | how messages reach the model (see Base models below) |
+| `/more`, `/stop <text>\|none` | keep writing the last reply; add or clear a stop sequence |
 | `/math unicode\|raw` | Unicode math or the raw LaTeX source |
 | `/export md\|json [file]` | save the conversation to a file |
 | `/cost`, `/model`, `/logs` | session cost; deployment details; engine log |
@@ -163,6 +165,25 @@ LaTeX math is shown as Unicode (`∫₀³ x² dx = 9`). Conversations are saved 
 
 Multi-line input: Esc then Enter, or start and end the message with `"""`. Ctrl+C stops the
 reply that is being generated.
+
+### Base models
+
+A base model is trained to continue text, not to chat. It usually has no chat template, so
+the engines' chat API can't format a conversation for it. summon checks this before renting
+anything. If a chat-tuned version exists (for example `Mistral-7B-v0.1` →
+`Mistral-7B-Instruct-v0.1`), the wizard offers it; for chatting it is the better choice.
+`summon models info <repo>` shows whether a repo has a chat template.
+
+If you deploy the base model anyway, the chat uses one of two other modes:
+
+- **transcript** (automatic without a chat template): summon writes the conversation out as
+  a script ("User: … / Assistant: …") and the model writes the assistant's next line. It
+  works best on 7B+ models.
+- **complete** (`/mode complete`): each message is text for the model to continue, such as
+  the start of a story, an email or code. `/more` keeps it going.
+
+Both modes use a slightly lower temperature and a repetition penalty, because base models
+loop more. `/stop <text>` ends generation at a string you choose, for example `/stop \n\n`.
 
 Every deployment is also an OpenAI-compatible API. `summon tunnel NAME` opens it on
 `localhost` and prints the URL and key for other tools.

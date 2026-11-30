@@ -44,6 +44,7 @@ def run_chat(
         temperature=settings.chat.temperature,
         max_tokens=min(settings.chat.max_tokens, dep.context // 2),
         deployment_name=dep.name,
+        mode="transcript" if dep.chat_mode == "transcript" else "chat",
     )
 
     def logs(lines: int) -> str:
@@ -80,6 +81,7 @@ def run_chat(
         math=math or settings.chat.math,
         on_turn=touch,
     )
+    app.mode_banner()
     if load_id is not None:
         conv = session.load(load_id)
         console.print(f"[green]Continuing #{conv.id}[/] {conv.title or ''}")

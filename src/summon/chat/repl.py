@@ -19,7 +19,7 @@ from rich.table import Table
 
 from summon.chat import history
 from summon.chat.render import MathMode, StreamView, render
-from summon.chat.session import ChatSession, TurnStats
+from summon.chat.session import MODES, ChatSession, TurnStats
 from summon.core.errors import SummonError
 
 HELP = [
@@ -30,6 +30,9 @@ HELP = [
     ("/max <n>", "max tokens per reply"),
     ("/math unicode|raw", "how LaTeX math is shown (re-renders the last reply)"),
     ("/retry", "regenerate the last reply"),
+    ("/mode chat|transcript|complete", "how messages reach the model (base models: transcript)"),
+    ("/more", "keep writing the last reply (transcript and complete modes)"),
+    ("/stop [text|none]", "show, add or clear a stop sequence"),
     ("/compact", "drop the oldest turns to free context"),
     ("/history [n]", "recent saved conversations"),
     ("/load <id>", "continue a saved conversation"),
@@ -93,6 +96,7 @@ class ChatApp:
         self.idle_warning = ""
         self.exit_reason: str | None = None  # "idle" when the idle timer ended the chat
         self._pt_app: object = None
+        session.on_notice = lambda message: self.console.print(f"[yellow]{escape(message)}[/]")
 
     # ----------------------------------------------------------------------- status
 
@@ -153,6 +157,8 @@ class ChatApp:
 
     def toolbar(self) -> str:
         parts = [self.session.model.rsplit("/", 1)[-1]]
+        if self.session.mode != "chat":
+            parts.append(f"{self.session.mode} mode")
         if self.ctx.engine:
             parts.append(self.ctx.engine)
         if self.ctx.gpu:
@@ -289,6 +295,9 @@ class ChatApp:
             "/max": self._max,
             "/math": self._math,
             "/retry": self._retry,
+            "/mode": self._mode,
+            "/more": self._more,
+            "/stop": self._stop_seq,
             "/compact": self._compact,
             "/history": self._history,
             "/load": self._load,
@@ -357,6 +366,52 @@ class ChatApp:
         if last:
             self.console.rule(style="dim")
             self.console.print(render(last, self.math))
+
+    def mode_banner(self) -> None:
+        """Explain a non-chat mode when the chat opens."""
+        notes = {
+            "transcript": "Transcript mode: this model has no chat template, so the "
+            "conversation is sent as a script and the model writes the assistant's lines. "
+            "Works best on 7B+ models. /mode complete for raw text completion.",
+            "complete": "Complete mode: each message is text for the model to continue; "
+            "/more keeps going.",
+        }
+        note = notes.get(self.session.mode)
+        if note:
+            self.console.print(f"[cyan]{note}[/]")
+
+    def _mode(self, arg: str) -> None:
+        if arg not in MODES:
+            raise SummonError(
+                "Usage: /mode chat|transcript|complete",
+                hint=f"Now {self.session.mode}. chat: the model's chat template. transcript: "
+                "the conversation as a script (base models). complete: raw text completion.",
+            )
+        self.session.set_mode(arg)
+        extra = (
+            f" (temperature {self.session.temperature:g}, "
+            f"repetition penalty {self.session.frequency_penalty:g})"
+            if arg != "chat"
+            else ""
+        )
+        self.console.print(f"Mode: {arg}{extra}")
+        self.mode_banner()
+
+    def _more(self, _: str) -> None:
+        self._run_turn(self.session.continue_last)
+
+    def _stop_seq(self, arg: str) -> None:
+        if not arg:
+            shown = ", ".join(repr(s) for s in self.session.stop) or "(none)"
+            self.console.print(f"Stop sequences: {escape(shown)}")
+            return
+        if arg.lower() == "none":
+            self.session.stop.clear()
+            self.console.print("Stop sequences cleared.")
+            return
+        text = arg.replace("\\n", "\n")  # "/stop \n\n" stops at a blank line
+        self.session.stop.append(text)
+        self.console.print(f"Generation stops at {escape(repr(text))}.")
 
     def _retry(self, _: str) -> None:
         self._run_turn(self.session.retry)

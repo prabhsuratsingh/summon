@@ -66,22 +66,31 @@ def smoke_test(
     api_key: str,
     served_name: str,
     prompt: str = "Introduce yourself in one short sentence.",
+    transcript: bool = False,
 ) -> SmokeResult:
+    """One short reply. ``transcript``: the completion API with a script, for models
+    without a chat template (as the chat does in transcript mode)."""
+    from summon.chat.session import TRANSCRIPT_STOPS, build_transcript
+
     started = time.monotonic()
+    body: dict[str, object] = {"model": served_name, "max_tokens": 64, "temperature": 0.7}
+    if transcript:
+        path = "/v1/completions"
+        body["prompt"] = build_transcript(None, [{"role": "user", "content": prompt}])
+        body["stop"] = list(TRANSCRIPT_STOPS)
+    else:
+        path = "/v1/chat/completions"
+        body["messages"] = [{"role": "user", "content": prompt}]
     r = http.post(
-        f"{base_url}/v1/chat/completions",
+        f"{base_url}{path}",
         headers={"Authorization": f"Bearer {api_key}"},
-        json={
-            "model": served_name,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 64,
-            "temperature": 0.7,
-        },
+        json=body,
         timeout=120.0,
     )
     r.raise_for_status()
     data = r.json()
-    reply = data["choices"][0]["message"].get("content") or ""
+    choice = data["choices"][0]
+    reply = (choice.get("text") if transcript else choice["message"].get("content")) or ""
     usage = data.get("usage") or {}
     return SmokeResult(
         reply=reply.strip(),
