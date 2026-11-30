@@ -1,5 +1,6 @@
 """Modal dialogs (the wizards' questions) and full screens (help, history)."""
 
+from pathlib import Path
 from typing import Any
 
 from rich.console import RenderableType
@@ -8,7 +9,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, Input, Label, OptionList, Static
+from textual.widgets import Button, DirectoryTree, Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
 # --------------------------------------------------------------------------- dialogs
@@ -100,6 +101,43 @@ class TextDialog(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class FilePicker(ModalScreen[str | None]):
+    """Choose a document to attach: browse, or type/paste a path (drag a file onto the
+    terminal to paste its path)."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, start: str | None = None) -> None:
+        super().__init__()
+        self.start = start or str(Path.cwd())
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog picker"):
+            yield Label("Attach a document (text, code, PDF, .docx)", classes="dialog-title")
+            yield Input(placeholder="Path, or pick below", id="path")
+            yield DirectoryTree(self.start, id="tree")
+            yield Label("[dim]Enter on a file: attach · Backspace in the tree: up · Esc: cancel[/]")
+
+    def on_mount(self) -> None:
+        self.query_one("#tree", DirectoryTree).focus()
+
+    def on_directory_tree_file_selected(self, event: DirectoryTree.FileSelected) -> None:
+        self.dismiss(str(event.path))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        value = event.value.strip().strip('"')
+        if value:
+            self.dismiss(value)
+
+    def key_backspace(self) -> None:
+        tree = self.query_one("#tree", DirectoryTree)
+        if tree.has_focus:
+            tree.path = Path(str(tree.path)).resolve().parent
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 # --------------------------------------------------------------------------- screens
 
 
@@ -129,6 +167,10 @@ HELP_TEXT = """\
 [b]In the chat[/b]
   Enter sends. Every chat command works: /new /system /temp /max /mode /more /stop
   /retry /compact /history /load /export /cost /model /logs. Ctrl+X stops a reply.
+  /attach            pick a document (text, code, PDF, .docx) to send with your next message
+  /attach FILE       the same, by path (drag a file onto the terminal to paste its path)
+  /save              save the file in the last reply ("write that as a LaTeX file")
+  /save all | N | reply [NAME]   every file, one of them, or the whole reply as Markdown
 
 Quitting with deployments still running asks what to do with them.
 """

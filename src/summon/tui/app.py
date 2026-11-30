@@ -6,6 +6,7 @@ wizards run in a worker thread through :mod:`summon.tui.bridge`, the chat pane d
 :class:`~summon.chat.session.ChatSession`.
 """
 
+import contextlib
 import threading
 import time
 from collections.abc import Callable
@@ -19,10 +20,12 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.widgets import DataTable, Footer, Input, RichLog, Static, TabbedContent, TabPane
 
 from summon import __version__, billing
 from summon.chat import history
+from summon.chat.files import collapse_attachments
 from summon.chat.launch import Connection, build_chat, connect
 from summon.chat.render import render
 from summon.chat.repl import ChatApp
@@ -65,6 +68,8 @@ Screen { layout: vertical; }
 .dialog { width: 90%; max-width: 130; height: auto; max-height: 85%; padding: 1 2;
           background: $panel; border: thick $primary; }
 .dialog OptionList { height: auto; max-height: 20; }
+.picker { height: 80%; }
+.picker DirectoryTree { height: 1fr; }
 .dialog-title { text-style: bold; margin-bottom: 1; width: 100%; }
 .buttons { height: auto; margin-top: 1; }
 .buttons Button { margin-right: 2; }
@@ -170,7 +175,7 @@ class SummonApp(App[None]):
 
     def on_unmount(self) -> None:
         live.set_factory(None)
-        self._close_chat()
+        self._close_chat(quiet=True)  # the panes are already gone
         if self.vast is not None:
             self.vast.close()
 
@@ -183,13 +188,20 @@ class SummonApp(App[None]):
     # ----------------------------------------------------------------------- panes
 
     def _emit_output(self, line: Text) -> None:
-        bridge.on_ui(self, self.query_one("#outlog", RichLog).write, line)
+        def write() -> None:
+            with contextlib.suppress(NoMatches):  # after the app has closed
+                self.query_one("#outlog", RichLog).write(line)
+
+        bridge.on_ui(self, write)
 
     def _emit_chat(self, line: Text) -> None:
         bridge.on_ui(self, self._chat_append, Static(line, classes="note"))
 
     def _chat_append(self, widget: Static) -> None:
-        log = self.query_one("#chatlog", VerticalScroll)
+        try:
+            log = self.query_one("#chatlog", VerticalScroll)
+        except NoMatches:  # after the app has closed
+            return
         log.mount(widget)
         log.scroll_end(animate=False)
 
@@ -562,10 +574,11 @@ class SummonApp(App[None]):
             f"[dim]Endpoint for other tools: {conn.tunnel.base_url}/v1[/]"
         )
 
-    def _close_chat(self) -> None:
+    def _close_chat(self, quiet: bool = False) -> None:
         if self.conn is not None:
             self.conn.tunnel.close()
-            self.chat_console.print("[dim]Chat closed. The deployment keeps running.[/]")
+            if not quiet:
+                self.chat_console.print("[dim]Chat closed. The deployment keeps running.[/]")
         self.conn = None
         self.chat = None
         try:
@@ -601,6 +614,9 @@ class SummonApp(App[None]):
         if chat.busy:
             self.notify("Still answering (Ctrl+X stops it).", severity="warning")
             return
+        if word == "/attach" and stripped == "/attach":
+            self._pick_attachment()
+            return
         if word in ("/retry", "/more"):
             self._chat_append(Static(Text(stripped), classes="user"))
             self._turn(word[1:], "")
@@ -610,7 +626,7 @@ class SummonApp(App[None]):
         else:
             message = stripped[1:] if stripped.startswith("//") else text.strip("\n")
             self._chat_append(Static(Text(f"> {message}"), classes="user"))
-            self._turn("send", message)
+            self._turn("send", chat.compose(message))
 
     @work(thread=True, group="chat")
     def _chat_command(self, line: str) -> None:
@@ -676,13 +692,21 @@ class SummonApp(App[None]):
         if stats.interrupted:
             bits.append("stopped")
         if stats.finish_reason == "length":
-            bits.append("hit the reply limit (/max to raise, /more to continue)")
+            bits.append("hit the reply limit (/more continues it)")
         if bits:
             self.call_from_thread(
                 self._chat_append, Static(Text(" · ".join(bits), style="dim"), classes="note")
             )
+        chat.files_note()
         if chat.on_turn:
             chat.on_turn()
+
+    def _pick_attachment(self) -> None:
+        def picked(path: str | None) -> None:
+            if path and self.chat is not None:
+                self._chat_command(f'/attach "{path}"')
+
+        self.push_screen(screens.FilePicker(), picked)
 
     def action_stop_reply(self) -> None:
         self._stop_reply = True
@@ -803,7 +827,8 @@ class SummonApp(App[None]):
             parts.append(Text(f"System: {conv.system_prompt}", style="dim"))
         for m in history.messages(conv_id):
             if m.role == "user":
-                parts.append(Text(f"\n> {m.content}", style="bold cyan"))
+                shown = collapse_attachments(m.content)
+                parts.append(Text(f"\n> {shown}", style="bold cyan"))
             elif m.role == "assistant":
                 parts.append(render(m.content, config.load().chat.math))
         self.push_screen(

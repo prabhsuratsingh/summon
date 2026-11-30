@@ -6,6 +6,7 @@ clears the input line); Ctrl+D or /exit leaves.
 """
 
 import contextlib
+import shlex
 import threading
 import time
 from collections.abc import Callable
@@ -17,7 +18,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from summon.chat import history
+from summon.chat import files, history
 from summon.chat.render import MathMode, StreamView, render
 from summon.chat.session import MODES, ChatSession, TurnStats
 from summon.core.errors import SummonError
@@ -27,11 +28,13 @@ HELP = [
     ("/new", "start a new conversation"),
     ("/system [text|none]", "show or set the system prompt"),
     ("/temp <0-2>", "sampling temperature"),
-    ("/max <n>", "max tokens per reply"),
+    ("/max <n|auto>", "max tokens per reply (auto: all the room left)"),
     ("/math unicode|raw", "how LaTeX math is shown (re-renders the last reply)"),
     ("/retry", "regenerate the last reply"),
+    ("/attach <file> [file...]", "send documents (text, code, PDF, .docx) with your next message"),
+    ("/save [n|all|reply] [name]", "save a file from the last reply (default: Downloads/summon)"),
     ("/mode chat|transcript|complete", "how messages reach the model (base models: transcript)"),
-    ("/more", "keep writing the last reply (transcript and complete modes)"),
+    ("/more", "keep writing the last reply"),
     ("/stop [text|none]", "show, add or clear a stop sequence"),
     ("/compact", "drop the oldest turns to free context"),
     ("/history [n]", "recent saved conversations"),
@@ -66,6 +69,15 @@ BALANCE_EVERY_S = 60
 HEARTBEAT_EVERY_S = 300
 
 
+def split_paths(arg: str) -> list[str]:
+    """File paths from ``/attach``. One existing path is taken whole, spaces and all
+    (``C:/Users/Jane Doe/a.pdf``); otherwise words split, quotes group, backslashes stay."""
+    whole = arg.strip().strip('"').strip("'")
+    if Path(whole).expanduser().is_file():
+        return [whole]
+    return [p.strip('"').strip("'") for p in shlex.split(arg, posix=False)]
+
+
 def _tokens(n: int) -> str:
     return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
@@ -96,6 +108,7 @@ class ChatApp:
         self.idle_warning = ""
         self.exit_reason: str | None = None  # "idle" when the idle timer ended the chat
         self._pt_app: object = None
+        self.attachments: list[files.Attachment] = []  # sent with the next message
         session.on_notice = lambda message: self.console.print(f"[yellow]{escape(message)}[/]")
 
     # ----------------------------------------------------------------------- status
@@ -180,7 +193,18 @@ class ChatApp:
     # ----------------------------------------------------------------------- turns
 
     def ask(self, text: str) -> TurnStats | None:
-        return self._run_turn(lambda on_event: self.session.send(text, on_event))
+        content = self.compose(text)
+        return self._run_turn(lambda on_event: self.session.send(content, on_event))
+
+    def compose(self, text: str) -> str:
+        """The message to send: queued attachments (then cleared) plus ``text``."""
+        if not self.attachments:
+            return text
+        names = ", ".join(a.name for a in self.attachments)
+        self.console.print(f"[dim]Sending with {escape(names)}[/]")
+        content = files.with_attachments(text, self.attachments)
+        self.attachments = []
+        return content
 
     def _run_turn(self, call: Callable[..., TurnStats]) -> TurnStats | None:
         self.busy = True
@@ -248,13 +272,32 @@ class ChatApp:
         if stats.interrupted:
             note += " · stopped"
         if stats.finish_reason == "length":
-            note += " · hit the reply limit (/max to raise)"
+            note += " · hit the reply limit (/more continues it)"
         self.console.print(f"[dim]{note}[/]")
+        self.files_note()
         if self.session.near_limit():
             self.console.print(
                 f"[yellow]Context is nearly full ({_tokens(self.session.tokens_in_context)}"
                 f"/{_tokens(self.session.context)}).[/] /compact drops old turns; /new starts over."
             )
+
+    def files_note(self) -> None:
+        """After a reply: name the files in it, so the user knows /save will work."""
+        reply = self._last_reply()
+        blocks = files.code_blocks(reply) if reply else []
+        if blocks:
+            names = ", ".join(self._names(blocks))
+            self.console.print(f"[cyan]Files in this reply:[/] {escape(names)}  [dim](/save)[/]")
+
+    def _last_reply(self) -> str | None:
+        return next(
+            (m["content"] for m in reversed(self.session.messages) if m["role"] == "assistant"),
+            None,
+        )
+
+    def _names(self, blocks: list[files.CodeBlock]) -> list[str]:
+        stem = f"summon-{self.session.conversation_id or 'reply'}"
+        return [files.default_name(b, i, stem) for i, b in enumerate(blocks, 1)]
 
     def _error(self, exc: SummonError) -> None:
         self.console.print(f"[red]{escape(exc.message)}[/]")
@@ -295,6 +338,8 @@ class ChatApp:
             "/max": self._max,
             "/math": self._math,
             "/retry": self._retry,
+            "/attach": self._attach,
+            "/save": self._save,
             "/mode": self._mode,
             "/more": self._more,
             "/stop": self._stop_seq,
@@ -302,7 +347,6 @@ class ChatApp:
             "/history": self._history,
             "/load": self._load,
             "/title": self._title,
-            "/save": self._title,
             "/export": self._export,
             "/cost": self._cost,
             "/model": self._model,
@@ -347,9 +391,14 @@ class ChatApp:
         self.console.print(f"Temperature {value}")
 
     def _max(self, arg: str) -> None:
+        if arg.lower() == "auto":
+            self.session.max_tokens = None
+            self.console.print("Replies can use all the room left in the context.")
+            return
         if not arg.isdigit() or not 1 <= int(arg) < self.session.context:
             raise SummonError(
-                f"Usage: /max <1-{self.session.context - 1}>", hint=f"Now {self.session.max_tokens}"
+                f"Usage: /max <1-{self.session.context - 1}|auto>",
+                hint=f"Now {max_label(self.session.max_tokens)}",
             )
         self.session.max_tokens = int(arg)
         self.console.print(f"Max reply tokens {arg}")
@@ -413,6 +462,78 @@ class ChatApp:
         self.session.stop.append(text)
         self.console.print(f"Generation stops at {escape(repr(text))}.")
 
+    def _attach(self, arg: str) -> None:
+        if not arg:
+            if not self.attachments:
+                self.console.print(
+                    "Nothing attached. /attach <file> adds a document to your next message."
+                )
+                return
+            for a in self.attachments:
+                self.console.print(f"  {escape(a.name)}  (~{_tokens(a.tokens)} tokens)")
+            self.console.print("[dim]Sent with your next message. /attach clear removes them.[/]")
+            return
+        if arg.lower() == "clear":
+            self.attachments = []
+            self.console.print("Attachments cleared.")
+            return
+        for path in split_paths(arg):
+            att = files.read_attachment(path)
+            self.attachments.append(att)
+            self.console.print(
+                f"[green]Attached[/] {escape(att.name)} "
+                f"(~{_tokens(att.tokens)} tokens{', from PDF' if att.kind == 'pdf' else ''})"
+            )
+        total = sum(a.tokens for a in self.attachments) + self.session.tokens_in_context
+        if total > self.session.context * 0.8:
+            self.console.print(
+                f"[yellow]That is ~{_tokens(total)} tokens; this deployment's context is "
+                f"{_tokens(self.session.context)}.[/] It may not fit: attach less, /new to start "
+                "over, or deploy with a longer --context."
+            )
+        else:
+            self.console.print("[dim]It goes with your next message.[/]")
+
+    def _save(self, arg: str) -> None:
+        reply = self._last_reply()
+        if reply is None:
+            raise SummonError("Nothing to save yet")
+        from summon.core import config
+
+        folder = files.files_dir(config.load().chat.files_dir)
+        words = arg.split(maxsplit=1)
+        which = words[0].lower() if words else ""
+        name = words[1].strip() if len(words) > 1 else None
+        blocks = files.code_blocks(reply)
+        names = self._names(blocks)
+        if which == "reply":
+            path = files.save_text(reply, name or f"summon-reply-{self.session.turns}.md", folder)
+            self.console.print(f"[green]Saved[/] {escape(str(path))}")
+            return
+        if which and not which.isdigit() and which != "all":
+            name, which = arg.strip(), ""  # "/save answer.tex": a name for the only block
+        if not blocks:
+            raise SummonError(
+                "No files in the last reply",
+                hint='Ask for a file ("write that as a LaTeX file"), or /save reply for the '
+                "whole reply as Markdown.",
+            )
+        if which == "all":
+            for block, block_name in zip(blocks, names, strict=True):
+                path = files.save_text(block.code, block_name, folder)
+                self.console.print(f"[green]Saved[/] {escape(str(path))}")
+            return
+        if not which and len(blocks) > 1:
+            for i, (block, block_name) in enumerate(zip(blocks, names, strict=True), 1):
+                self.console.print(f"  {i}. {escape(block_name)}  ({block.lines} lines)")
+            self.console.print("[dim]/save <n> [name] saves one, /save all saves them all.[/]")
+            return
+        index = int(which) - 1 if which else 0
+        if not 0 <= index < len(blocks):
+            raise SummonError(f"The last reply has {len(blocks)} file(s)")
+        path = files.save_text(blocks[index].code, name or names[index], folder)
+        self.console.print(f"[green]Saved[/] {escape(str(path))}")
+
     def _retry(self, _: str) -> None:
         self._run_turn(self.session.retry)
 
@@ -455,7 +576,8 @@ class ChatApp:
             self.console.print(f"[dim]... {len(shown) - last_n} earlier messages[/]")
         for m in shown[-last_n:]:
             if m["role"] == "user":
-                self.console.print(f"[bold cyan]>[/] {escape(m['content'])}")
+                shown_text = files.collapse_attachments(m["content"])
+                self.console.print(f"[bold cyan]>[/] {escape(shown_text)}")
             else:
                 self.console.print(render(m["content"], self.math))
         self.console.rule(style="dim")
@@ -500,7 +622,7 @@ class ChatApp:
         s = self.session
         self.console.print(
             f"{escape(s.model)} · {self.ctx.engine or '?'} · {self.ctx.gpu or '?'} · "
-            f"context {s.context:,} · temp {s.temperature} · max reply {s.max_tokens}"
+            f"context {s.context:,} · temp {s.temperature} · max reply {max_label(s.max_tokens)}"
         )
 
     def _logs(self, arg: str) -> None:
@@ -619,3 +741,7 @@ def history_table(convs: list[history.Conversation], current: int | None = None)
             _local_time(c.updated_at),
         )
     return table
+
+
+def max_label(max_tokens: int | None) -> str:
+    return "auto" if max_tokens is None else str(max_tokens)

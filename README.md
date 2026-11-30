@@ -171,8 +171,9 @@ LaTeX math is shown as Unicode (`∫₀³ x² dx = 9`). Conversations are saved 
 | --- | --- |
 | `/new`, `/load <id>`, `/history` | start, continue or list conversations |
 | `/system <text>` | set the system prompt |
-| `/temp <0-2>`, `/max <n>` | temperature and maximum tokens per reply |
+| `/temp <0-2>`, `/max <n\|auto>` | temperature and maximum tokens per reply (auto, the default: all the room left in the context) |
 | `/retry`, `/compact` | regenerate the last reply; drop old turns to free context |
+| `/attach <file>`, `/save [n\|all\|reply] [name]` | send a document with your next message; save a file from the last reply (see Files below) |
 | `/mode chat\|transcript\|complete` | how messages reach the model (see Base models below) |
 | `/more`, `/stop <text>\|none` | keep writing the last reply; add or clear a stop sequence |
 | `/math unicode\|raw` | Unicode math or the raw LaTeX source |
@@ -182,6 +183,34 @@ LaTeX math is shown as Unicode (`∫₀³ x² dx = 9`). Conversations are saved 
 
 Multi-line input: Esc then Enter, or start and end the message with `"""`. Ctrl+C stops the
 reply that is being generated.
+
+### Files
+
+**Documents in:** `/attach report.pdf` reads a file on your computer and sends its text with
+your next message. It works for text, code, LaTeX, CSV, JSON, PDF (text, not scanned images)
+and Word `.docx` files. You can attach several. `/attach` on its own lists them. In the app,
+`/attach` on its own opens a file picker; you can also drag a file onto the terminal to
+paste its path. The text goes only to your own deployment, and it counts against the
+model's context, so summon warns when a document probably won't fit.
+
+**Files out:** ask for a file and the model writes it in its reply:
+
+```
+> write that proof as a LaTeX file
+Here it is:
+  \documentclass{article} ...
+Files in this reply: proof.tex  (/save)
+> /save
+Saved C:\Users\you\Downloads\summon\proof.tex
+```
+
+- `/save` saves the file, or lists them when a reply has several. `/save 2` saves one of
+  them, `/save all` saves every one, and `/save reply` saves the whole reply as Markdown.
+  Add a name to choose it, for example `/save 2 plot.py`.
+- Files go to `Downloads/summon` (`summon config set chat.files_dir PATH` to change it), and
+  existing files are never overwritten.
+- summon asks the model to name the files it writes. Without a name, it picks one from the
+  language (`summon-12-1.tex`).
 
 ### Base models
 
@@ -278,7 +307,8 @@ value `none` restores the default.
 | `deploy.destroy_on_exit` | true | make "destroy" the default when chat ends |
 | `deploy.default_engine` | - | preselect an engine in the wizard |
 | `chat.math` | unicode | `unicode` or `raw` |
-| `chat.temperature`, `chat.max_tokens`, `chat.system_prompt` | 0.7, 2048, - | chat defaults |
+| `chat.files_dir` | Downloads/summon | where `/save` writes files |
+| `chat.temperature`, `chat.max_tokens`, `chat.system_prompt` | 0.7, - (no cap), - | chat defaults |
 
 Every setting can also come from an environment variable, for example
 `SUMMON_BUDGET__MAX_DPH=1.0`. `summon config path` shows where the config file, local

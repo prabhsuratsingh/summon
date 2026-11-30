@@ -96,8 +96,15 @@ class DeploySettings(BaseModel):
 class ChatSettings(BaseModel):
     math: MathMode = Field(default="unicode", description="How LaTeX math is displayed.")
     temperature: float = Field(default=0.7, ge=0, le=2)
-    max_tokens: int = Field(default=2048, gt=0)
+    max_tokens: int | None = Field(
+        default=None,
+        gt=0,
+        description="Cap on tokens per reply (unset: as much as the context has room for).",
+    )
     system_prompt: str | None = None
+    files_dir: str | None = Field(
+        default=None, description="Where /save writes files (default: Downloads/summon)."
+    )
 
 
 class ConfigModel(BaseModel):
@@ -161,7 +168,8 @@ def _read_file() -> dict[str, Any]:
 def _write_file(settings: ConfigModel) -> None:
     path = paths.config_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = settings.model_dump(mode="json", exclude_none=True)
+    # Defaults are left out: written down, they would pin old values when a default changes.
+    data = settings.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
     path.write_text(tomli_w.dumps(data), encoding="utf-8")
 
 

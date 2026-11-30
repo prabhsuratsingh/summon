@@ -85,6 +85,7 @@ def test_sidebar_lists_deployments_and_j_k_move_the_selection() -> None:
         assert table.row_count == 2
         first = app.selected
         await pilot.press("j")
+        await pilot.pause()  # let the row-highlight event arrive
         assert app.selected != first
         assert app.selected in ("qwen-aaaa", "mistral-bbbb")
         overview = text_of(app.query_one("#overview-body", Static))
@@ -279,5 +280,34 @@ def test_chat_pane_streams_replies_and_runs_chat_commands() -> None:
         await pilot.press(*"/exit", "enter")
         await pilot.pause()
         assert app.chat is None and box.disabled
+
+    run(body)
+
+
+def test_attach_in_the_chat_opens_a_file_picker(tmp_path: Any) -> None:
+    dep = deployment("qwen-aaaa")
+    doc = tmp_path / "notes.txt"
+    doc.write_text("remember the milk", encoding="utf-8")
+    server = FakeServer([])
+
+    async def body(app: SummonApp, pilot: Any) -> None:
+        session = ChatSession(
+            client=server.client(), model=dep.served_name, context=8192, persist=False
+        )
+        app.chat = ChatApp(app.chat_console, session)
+        app.conn = type("C", (), {"dep": dep, "tunnel": FakeTunnel()})()
+        box = app.query_one("#chatinput", Input)
+        box.disabled = False
+        app.set_tab("chat")
+        box.focus()
+        await pilot.press(*"/attach", "enter")
+        await pilot.pause()
+        assert isinstance(app.screen, screens.FilePicker)
+        app.screen.query_one("#path", Input).value = str(doc)
+        app.screen.query_one("#path", Input).focus()
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert [a.name for a in app.chat.attachments] == ["notes.txt"]
 
     run(body)

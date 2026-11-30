@@ -84,7 +84,7 @@ def test_server_error_keeps_history_clean() -> None:
     def bad(body: dict[str, Any]) -> httpx2.Response:
         return httpx2.Response(400, json={"error": {"message": "maximum context length is 4096"}})
 
-    chat = session(FakeServer([bad]))
+    chat = session(FakeServer([bad] * 10))  # every smaller retry fails too
     with pytest.raises(ServiceError) as info:
         chat.send("hi", collect()[1])
     assert "400" in info.value.message and "maximum context" in (info.value.hint or "")
@@ -126,3 +126,35 @@ def test_retry_regenerates_last_reply() -> None:
     chat.retry(collect()[1])
     assert [m["content"] for m in chat.messages[1:]] == ["q", "second"]
     assert len(server.requests[1]["messages"]) == 2
+
+
+def test_no_cap_lets_the_reply_use_the_room_left() -> None:
+    server = FakeServer([sse(["ok"])])
+    chat = session(server)  # max_tokens None: no cap
+    chat.send("y" * 3500, collect()[1])  # ~1000 tokens of prompt
+    sent = server.requests[0]["max_tokens"]
+    assert 2048 < sent < 4096 - 1000
+
+
+def test_context_overflow_retries_with_a_smaller_reply() -> None:
+    def overflow(_: dict[str, Any]) -> httpx2.Response:
+        return httpx2.Response(
+            400, json={"message": "This model's maximum context length is 4096 tokens."}
+        )
+
+    server = FakeServer([overflow, sse(["ok"])])
+    chat = session(server)
+    stats = chat.send("hi", collect()[1])
+    first, second = (r["max_tokens"] for r in server.requests)
+    assert second == first // 2 and stats.finish_reason == "stop"
+
+
+def test_more_continues_a_chat_reply_cut_at_the_limit() -> None:
+    server = FakeServer([sse(["Part one,"], finish="length"), sse([" part two."])])
+    chat = session(server)
+    assert chat.send("write", collect()[1]).finish_reason == "length"
+    chat.continue_last(collect()[1])
+    sent = server.requests[1]
+    assert sent["continue_final_message"] is True and sent["add_generation_prompt"] is False
+    assert sent["messages"][-1] == {"role": "assistant", "content": "Part one,"}
+    assert chat.messages[-1]["content"] == "Part one, part two."

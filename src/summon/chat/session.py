@@ -24,11 +24,16 @@ import openai
 from openai import OpenAI
 
 from summon.chat import history
+from summon.chat.files import FILE_HINT
 from summon.core.errors import ServiceError
 
 MATH_HINT = "Write math in LaTeX using $...$ for inline and $$...$$ for display."
 CHARS_PER_TOKEN = 3.5  # rough estimate until the server reports real counts
 MIN_REPLY_TOKENS = 64
+# With no /max cap: base-model modes stop here, since nothing else ends a ramble there.
+BASE_REPLY_TOKENS = 2048
+# Token counts are estimates until the server reports them; leave this much slack.
+ROOM_MARGIN = 0.08
 
 EventKind = Literal["text", "think"]
 OnEvent = Callable[[EventKind, str], None]
@@ -161,7 +166,7 @@ class ChatSession:
     context: int
     system_prompt: str | None = None
     temperature: float = 0.7
-    max_tokens: int = 2048
+    max_tokens: int | None = None  # None: as much as the context has room for
     deployment_name: str | None = None
     persist: bool = True
     messages: list[dict[str, str]] = field(default_factory=list)
@@ -195,7 +200,8 @@ class ChatSession:
 
     def full_system_prompt(self) -> str:
         base = (self.system_prompt or "").strip()
-        return f"{base}\n\n{MATH_HINT}" if base else MATH_HINT
+        hints = f"{MATH_HINT}\n{FILE_HINT}"
+        return f"{base}\n\n{hints}" if base else hints
 
     def reset(self, system_prompt: str | None = None) -> None:
         """Start a new conversation (a new history entry on the first message)."""
@@ -238,7 +244,17 @@ class ChatSession:
         return self._tokens_in_context or self.estimated_tokens()
 
     def near_limit(self) -> bool:
-        return self.tokens_in_context + self.max_tokens > self.context
+        reserve = self.max_tokens or min(BASE_REPLY_TOKENS, self.context // 8)
+        return self.tokens_in_context + reserve > self.context
+
+    def reply_budget(self, room: int) -> int:
+        """max_tokens for a reply, given ``room`` tokens left in the context."""
+        room -= int(self.context * ROOM_MARGIN)
+        if self.max_tokens is not None:
+            return max(MIN_REPLY_TOKENS, min(self.max_tokens, room))
+        if self.mode != "chat":
+            room = min(room, BASE_REPLY_TOKENS)
+        return max(MIN_REPLY_TOKENS, room)
 
     def compact(self, target_fraction: float = 0.5) -> int:
         """Drop the oldest turns (keeping the system prompt) until history fits
@@ -292,9 +308,7 @@ class ChatSession:
         self._save("user", text)
         try:
             try:
-                stats, reply = self._stream(
-                    min(self.max_tokens, room), on_event, self._prompt(text)
-                )
+                stats, reply = self._stream(self.reply_budget(room), on_event, self._prompt(text))
             except NoChatTemplateError:
                 # Seen with vLLM: base models without a template get a 400 on the chat API.
                 self.set_mode("transcript")
@@ -303,9 +317,7 @@ class ChatSession:
                         "This model has no chat template, so summon switched to transcript "
                         "mode (the conversation is sent as a script). /mode chat switches back."
                     )
-                stats, reply = self._stream(
-                    min(self.max_tokens, room), on_event, self._prompt(text)
-                )
+                stats, reply = self._stream(self.reply_budget(room), on_event, self._prompt(text))
         except BaseException:
             if self.messages and self.messages[-1]["role"] == "user":
                 self.messages.pop()  # nothing came back; let the user retry cleanly
@@ -321,16 +333,15 @@ class ChatSession:
         return stats
 
     def continue_last(self, on_event: OnEvent) -> TurnStats:
-        """Keep writing the last reply (``/more``): transcript and complete modes."""
-        if self.mode == "chat":
-            raise ServiceError(
-                "/more works in transcript and complete modes",
-                hint="In chat mode, ask the model to go on.",
-            )
+        """Keep writing the last reply (``/more``), e.g. after it hit the reply limit."""
         if len(self.messages) < 3 or self.messages[-1]["role"] != "assistant":
             raise ServiceError("Nothing to continue yet")
         last = self.messages[-1]
-        if self.mode == "complete":
+        prompt: str | None
+        if self.mode == "chat":
+            prompt = None  # the chat API, continuing the final assistant message
+            used = self.estimated_tokens()
+        elif self.mode == "complete":
             prompt = self.messages[-2]["content"] + last["content"]
             used = int(len(prompt) / CHARS_PER_TOKEN)
         else:
@@ -339,7 +350,9 @@ class ChatSession:
         room = self.context - used
         if room < MIN_REPLY_TOKENS:
             raise ServiceError("No room left in the context to continue", hint="Use /new.")
-        stats, more = self._stream(min(self.max_tokens, room), on_event, prompt, lstrip=False)
+        stats, more = self._stream(
+            self.reply_budget(room), on_event, prompt, lstrip=False, resume=self.mode == "chat"
+        )
         last["content"] += more
         if more:
             self._save("assistant", more, stats)
@@ -355,9 +368,17 @@ class ChatSession:
         return self.send(user["content"], on_event)
 
     def _stream(
-        self, max_tokens: int, on_event: OnEvent, prompt: str | None = None, lstrip: bool = True
+        self,
+        max_tokens: int,
+        on_event: OnEvent,
+        prompt: str | None = None,
+        lstrip: bool = True,
+        resume: bool = False,
     ) -> tuple[TurnStats, str]:
-        """Stream a reply: the chat API, or the completion API when ``prompt`` is given."""
+        """Stream a reply: the chat API, or the completion API when ``prompt`` is given.
+        ``resume``: the chat API continues the final assistant message instead of
+        starting a new one (vLLM and SGLang need the flags; llama.cpp and Ollama
+        continue a trailing assistant message on their own)."""
         stats = TurnStats()
         splitter = ThinkSplitter()
         reply: list[str] = []
@@ -389,14 +410,23 @@ class ChatSession:
         api: Any = self.client.chat.completions if prompt is None else self.client.completions
         if prompt is None:
             common["messages"] = self.messages
+            if resume:
+                common["extra_body"] = {
+                    "continue_final_message": True,
+                    "add_generation_prompt": False,
+                }
         else:
             common["prompt"] = prompt
         try:
-            stream: Any = api.create(**common)
+            stream: Any = self._create(api, common)
         except openai.APIConnectionError as exc:
             raise ServiceError("Lost the connection to the model", hint=str(exc)) from exc
         except openai.APIStatusError as exc:
             detail = _detail(exc)
+            if resume and exc.status_code == 400:
+                raise ServiceError(
+                    "This server cannot continue a chat reply", hint="Ask the model to go on."
+                ) from exc
             if (
                 prompt is None
                 and exc.status_code == 400
@@ -436,6 +466,23 @@ class ChatSession:
         stats.total_s = time.monotonic() - started
         return stats, "".join(reply)
 
+    @staticmethod
+    def _create(api: Any, common: dict[str, Any]) -> Any:
+        """Start the request. If the server says prompt + reply would overflow the
+        context (our token count is an estimate), retry with a smaller reply."""
+        while True:
+            try:
+                return api.create(**common)
+            except openai.APIStatusError as exc:
+                smaller = common["max_tokens"] // 2
+                if not (
+                    exc.status_code == 400
+                    and _overflow(_detail(exc))
+                    and smaller >= MIN_REPLY_TOKENS
+                ):
+                    raise
+                common["max_tokens"] = smaller
+
     def _save(self, role: str, content: str, stats: TurnStats | None = None) -> None:
         if not self.persist:
             return
@@ -452,6 +499,12 @@ class ChatSession:
                 stats.completion_tokens if stats else None,
             ),
         )
+
+
+def _overflow(detail: str) -> bool:
+    """A 400 saying the prompt plus max_tokens is longer than the model's context."""
+    text = detail.lower()
+    return "context length" in text or "context window" in text or "maximum context" in text
 
 
 def _reasoning(delta: Any) -> str | None:

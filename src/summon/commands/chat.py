@@ -7,6 +7,7 @@ import typer
 from rich.markup import escape
 
 from summon.chat import history
+from summon.chat.files import collapse_attachments
 from summon.chat.launch import connect, run_chat
 from summon.chat.render import render
 from summon.chat.repl import history_table
@@ -125,7 +126,7 @@ def history_show(
         console.print(f"[dim]System: {escape(conv.system_prompt)}[/]")
     for m in history.messages(conv_id):
         if m.role == "user":
-            console.print(f"\n[bold cyan]>[/] {escape(m.content)}")
+            console.print(f"\n[bold cyan]>[/] {escape(collapse_attachments(m.content))}")
         elif m.role == "assistant":
             console.print(render(m.content, "raw" if math == "raw" else "unicode"))
 

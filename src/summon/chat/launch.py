@@ -73,7 +73,7 @@ def build_chat(
         context=dep.context,
         system_prompt=settings.chat.system_prompt,
         temperature=settings.chat.temperature,
-        max_tokens=min(settings.chat.max_tokens, dep.context // 2),
+        max_tokens=settings.chat.max_tokens,
         deployment_name=dep.name,
         mode="transcript" if dep.chat_mode == "transcript" else "chat",
     )

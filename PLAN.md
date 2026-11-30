@@ -568,6 +568,31 @@ Measured: the engine image start was 21 s on a host that had the image cached an
   - A full deploy → chat → destroy cycle in a real terminal.
   - Windows Terminal rendering of every pane.
 
+**Files in and out of a chat (2026-11-30, user request: upload documents, download files the model generates, e.g. "create a LaTeX file for this response").** See `chat/files.py`.
+
+- **In: `/attach`** reads the document locally and wraps it as `<document name="...">…</document>` ahead of the user's text in the next message.
+  - **Formats:** text and code (utf-8, then utf-16, then cp1252, CRLF normalized), PDF via `pypdf` (new dependency, text with `[page N]` markers; scanned PDFs get an OCR hint) and `.docx` (XML read from the zip, no Word library).
+  - **Refused:** images (no vision support yet), binaries, and files over 20 MB.
+  - **Context:** it warns when attachments plus history exceed 80% of the context.
+  - **Paths:** one existing path is taken whole, spaces and all. Otherwise `shlex(posix=False)` splits the words and keeps Windows backslashes.
+  - **Saved messages** show `[attached: name]` instead of the full text (REPL replay, `history show`, the app's history view).
+  - **In the app,** `/attach` with no path opens a `FilePicker` (DirectoryTree plus a path input, so drag-and-drop works).
+- **Out: models write files as fenced blocks.** `code_blocks()` finds each block and the name the model gave it:
+  - after the language (```` ```latex answer.tex ````, `latex:answer.tex`, `title="answer.tex"`);
+  - or ending the line before the block (`**plot.py**`, ``File: `src/main.rs` ``). The extension must start with a letter, so "version 1.0." is not taken as a file.
+  - **Prompting for names:** the chat system prompt now asks for names that way (`FILE_HINT`, next to the math hint).
+  - **After each reply,** the chat lists the files it found ("Files in this reply: answer.tex (/save)").
+  - **`/save`:**
+    - Saves the file, or lists them when there are several. `/save N [name]` saves one, `/save all` saves every one, and `/save reply [name]` saves the whole reply as Markdown.
+    - Unnamed blocks get `summon-<conversation>-<n>.<ext>` from the language.
+    - Files go to `chat.files_dir` (default Downloads/summon). Existing files are never overwritten (answer-2.tex), and directory parts are dropped so a name can't escape the folder.
+  - **Removed alias:** `/save` was an old alias for `/title`. It now saves files; `/title` still renames the conversation.
+- **Bugs caught by the tests:**
+  - CRLF line endings leaked into attachments.
+  - An unquoted path with a space attached a different file that happened to exist (`C:\Users\<first word>`).
+  - Quitting the app while a chat was open crashed in `on_unmount` (it printed into a pane that was already removed).
+- **Not yet tried with a live model.**
+
 Suggested first test model: `Qwen/Qwen2.5-0.5B-Instruct` (≈1 GB, ungated, runs on any GPU) — fast cycles, cents per test.
 
 ---
