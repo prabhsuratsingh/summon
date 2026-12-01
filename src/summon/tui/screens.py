@@ -171,6 +171,9 @@ HELP_TEXT = """\
   /attach FILE       the same, by path (drag a file onto the terminal to paste its path)
   /save              save the file in the last reply ("write that as a LaTeX file")
   /save all | N | reply [NAME]   every file, one of them, or the whole reply as Markdown
+  /research QUESTION look up recent papers (arXiv, Semantic Scholar) and answer from them
+                     --cited: most-cited, any year · --n N: how many papers (default 12)
+  /research key      add a free Semantic Scholar API key (it rarely answers without one)
 
 Quitting with deployments still running asks what to do with them.
 """

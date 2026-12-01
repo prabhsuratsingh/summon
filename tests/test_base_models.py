@@ -251,3 +251,23 @@ def test_transcript_replies_lose_the_newline_before_the_next_turn() -> None:
     chat = session(server, mode="transcript")
     chat.send("Capital of France?", collect()[1])
     assert chat.messages[-1]["content"] == "Paris."
+
+
+def test_templates_that_open_think_are_recognised() -> None:
+    from summon.hub.inspect import opens_think
+
+    qwen38 = (
+        "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n"
+        "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
+        "        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- else %}\n"
+        "        {{- '<think>\\n' }}\n    {%- endif %}\n{%- endif %}"
+    )
+    qwen3 = (
+        "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n"
+        "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
+        "        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}"
+    )
+    r1 = "{% if add_generation_prompt %}{{'<\uff5cAssistant\uff5c><think>\\n'}}{% endif %}"
+    assert opens_think(qwen38) and opens_think(r1)
+    assert not opens_think(qwen3) and not opens_think(None)
+    assert not opens_think("{{ messages }} <think> mentioned elsewhere")

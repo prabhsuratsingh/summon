@@ -158,3 +158,41 @@ def test_more_continues_a_chat_reply_cut_at_the_limit() -> None:
     assert sent["continue_final_message"] is True and sent["add_generation_prompt"] is False
     assert sent["messages"][-1] == {"role": "assistant", "content": "Part one,"}
     assert chat.messages[-1]["content"] == "Part one, part two."
+
+
+def test_template_that_opens_think_hides_the_reasoning() -> None:
+    server = FakeServer([sse(["We need to greet.", "</th", "ink>\n\nHello!"])])
+    chat = session(server, opens_think=True)
+    events, on = collect()
+    chat.send("hi", on)
+    assert [k for k, _ in events if k == "text"] == ["text"]
+    assert "".join(c for k, c in events if k == "think") == "We need to greet."
+    assert chat.messages[-1]["content"] == "Hello!"
+
+
+def test_opens_think_without_a_closing_tag_is_the_answer() -> None:
+    chat = session(FakeServer([sse(["Just the answer."])]), opens_think=True)
+    events, on = collect()
+    chat.send("hi", on)
+    assert ("text", "Just the answer.") in events
+    assert chat.messages[-1]["content"] == "Just the answer."
+
+
+def test_server_side_reasoning_wins_over_the_template_guess() -> None:
+    server = FakeServer([sse(["Hello!"], reasoning=["thinking..."])])
+    chat = session(server, opens_think=True)
+    events, on = collect()
+    chat.send("hi", on)
+    assert ("text", "Hello!") in events and chat.messages[-1]["content"] == "Hello!"
+
+
+def test_a_stray_closing_tag_is_learned() -> None:
+    server = FakeServer([sse(["User says hi. Reply.</think>\nHi there."]), sse(["x</think>y"])])
+    notices: list[str] = []
+    chat = session(server, on_notice=notices.append)
+    chat.send("hi", collect()[1])
+    assert chat.messages[-1]["content"] == "Hi there."
+    assert chat.opens_think and len(notices) == 1
+    events, on = collect()
+    chat.send("again", on)
+    assert ("think", "x") in events and chat.messages[-1]["content"] == "y"

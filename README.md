@@ -174,6 +174,7 @@ LaTeX math is shown as Unicode (`∫₀³ x² dx = 9`). Conversations are saved 
 | `/temp <0-2>`, `/max <n\|auto>` | temperature and maximum tokens per reply (auto, the default: all the room left in the context) |
 | `/retry`, `/compact` | regenerate the last reply; drop old turns to free context |
 | `/attach <file>`, `/save [n\|all\|reply] [name]` | send a document with your next message; save a file from the last reply (see Files below) |
+| `/research <question>` | look up recent papers and answer from them (see Research below) |
 | `/mode chat\|transcript\|complete` | how messages reach the model (see Base models below) |
 | `/more`, `/stop <text>\|none` | keep writing the last reply; add or clear a stop sequence |
 | `/math unicode\|raw` | Unicode math or the raw LaTeX source |
@@ -211,6 +212,39 @@ Saved C:\Users\you\Downloads\summon\proof.tex
   existing files are never overwritten.
 - summon asks the model to name the files it writes. Without a name, it picks one from the
   language (`summon-12-1.tex`).
+
+### Research
+
+A model only knows what it was trained on. `/research` looks papers up first, so it can
+answer about recent work:
+
+```
+> /research latest papers on mechanistic interpretability
+Searching arXiv and Semantic Scholar...
+  [1] 2026-11-10 Mechanistic Interpretability Needs a Logic of Inference
+  [2] 2026-11-05 Understanding AI from the Inside: ...
+  ...
+The most recent work focuses on ... [1] ... [2]
+```
+
+- summon searches arXiv and Semantic Scholar at the same time, merges papers found by both,
+  and sends titles, authors, dates, citation counts and abstracts with your question. The
+  model is told to answer from them and cite them as [1], [2]. The numbers match the list,
+  and each title is a link (in terminals that support links).
+- By default it takes the most relevant papers of the last year, newest first.
+  `--cited` takes the most-cited papers of any year (citation counts come from Semantic
+  Scholar), and `--n 20` changes how many (default 12, up to 40).
+- Your model first turns the question into up to three short search queries in the terms
+  researchers use ("a library like SGLang for robots" becomes queries such as
+  "vision-language-action model serving"), and summon shows them. Without a chat model
+  (base models), summon searches the question's keywords; if too few papers have all of
+  them, it takes papers with any of them.
+- Semantic Scholar rarely answers without an API key; summon then uses arXiv alone and
+  says so. Keys are free ([apply here](https://www.semanticscholar.org/product/api#api-key-form));
+  `/research key` stores one in your OS keyring, or set `SEMANTIC_SCHOLAR_API_KEY`.
+- The searches run on your computer, not on the GPU instance. Only the paper details go to
+  your deployment.
+- Only abstracts are sent, not full papers. Use `/attach paper.pdf` to discuss one in depth.
 
 ### Base models
 

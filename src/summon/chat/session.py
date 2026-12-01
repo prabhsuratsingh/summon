@@ -107,10 +107,20 @@ class ThinkSplitter:
 
     OPEN, CLOSE = "<think>", "</think>"
 
-    def __init__(self) -> None:
-        self.thinking = False
+    def __init__(self, implicit: bool = False) -> None:
+        # implicit: the chat template already opened <think>, so the reply starts as
+        # reasoning and only "</think>" marks where the answer begins.
+        self.implicit = implicit
+        self.thinking = implicit
+        self.closed = False  # saw "</think>"
         self._pending = ""
         self._started = False  # only a leading <think> counts
+
+    def answer_only(self) -> None:
+        """The server separates reasoning itself (reasoning_content), so the content
+        is all answer, even with a template that opens <think>."""
+        if self.implicit and not self.closed:
+            self.implicit = self.thinking = False
 
     def feed(self, text: str) -> list[tuple[EventKind, str]]:
         data = self._pending + text
@@ -123,6 +133,9 @@ class ThinkSplitter:
                     self._pending = data  # might still become "<think>"
                     return out
                 self._started = True
+                if stripped.startswith(self.OPEN) and self.implicit:
+                    data = stripped[len(self.OPEN) :]  # an echo of the template's tag
+                    continue
                 if stripped.startswith(self.OPEN):
                     self.thinking = True
                     data = stripped[len(self.OPEN) :]
@@ -138,6 +151,7 @@ class ThinkSplitter:
                 if idx:
                     out.append(("think", data[:idx]))
                 self.thinking = False
+                self.closed = True
                 data = data[idx + len(self.CLOSE) :].lstrip("\n")
                 continue
             out.append(("text", data))
@@ -167,6 +181,7 @@ class ChatSession:
     system_prompt: str | None = None
     temperature: float = 0.7
     max_tokens: int | None = None  # None: as much as the context has room for
+    opens_think: bool = False  # the chat template starts replies inside <think>
     deployment_name: str | None = None
     persist: bool = True
     messages: list[dict[str, str]] = field(default_factory=list)
@@ -380,8 +395,9 @@ class ChatSession:
         starting a new one (vLLM and SGLang need the flags; llama.cpp and Ollama
         continue a trailing assistant message on their own)."""
         stats = TurnStats()
-        splitter = ThinkSplitter()
+        splitter = ThinkSplitter(implicit=self.opens_think and prompt is None)
         reply: list[str] = []
+        thought: list[str] = []
         started = time.monotonic()
 
         def emit(kind: EventKind, chunk: str) -> None:
@@ -393,6 +409,8 @@ class ChatSession:
                 stats.ttft_s = time.monotonic() - started
             if kind == "text":
                 reply.append(chunk)
+            else:
+                thought.append(chunk)
             on_event(kind, chunk)
 
         common: dict[str, Any] = {
@@ -448,6 +466,7 @@ class ChatSession:
                         delta = choice.delta
                         reasoning = _reasoning(delta)
                         if reasoning:
+                            splitter.answer_only()
                             emit("think", reasoning)
                         if delta.content:
                             for kind, part in splitter.feed(delta.content):
@@ -456,6 +475,9 @@ class ChatSession:
                         stats.finish_reason = choice.finish_reason
             for kind, part in splitter.flush():
                 emit(kind, part)
+            if splitter.implicit and not splitter.closed and not reply and thought:
+                # No "</think>" after all (thinking was off): it was the answer.
+                emit("text", "".join(thought))
         except KeyboardInterrupt:
             stats.interrupted = True
             stream.close()
@@ -464,7 +486,19 @@ class ChatSession:
                 raise ServiceError("Lost the connection to the model", hint=str(exc)) from exc
             stats.interrupted = True
         stats.total_s = time.monotonic() - started
-        return stats, "".join(reply)
+        text = "".join(reply)
+        if prompt is None and not splitter.closed and "</think>" in text:
+            # The template opened <think> and we did not know: the reply so far was
+            # reasoning. Keep only the answer, and hide reasoning from now on.
+            text = text.split("</think>", 1)[1].lstrip("\n")
+            if not self.opens_think:
+                self.opens_think = True
+                if self.on_notice:
+                    self.on_notice(
+                        "That reply began with the model's reasoning. summon removed it "
+                        "from the conversation and hides it from now on."
+                    )
+        return stats, text
 
     @staticmethod
     def _create(api: Any, common: dict[str, Any]) -> Any:

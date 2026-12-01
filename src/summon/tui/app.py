@@ -551,6 +551,7 @@ class SummonApp(App[None]):
                 self.chat_console, self.vast, dep, conn.tunnel, conn.target, conn.api_key,
                 started_at=conn.started_at,
             )  # fmt: skip
+            chat.ask_secret = self.prompter.secret  # /research key: a password dialog
         except SummonError as exc:
             self.chat_console.print(f"[red]{escape(exc.message)}[/]")
             if exc.hint:
@@ -620,6 +621,9 @@ class SummonApp(App[None]):
         if word in ("/retry", "/more"):
             self._chat_append(Static(Text(stripped), classes="user"))
             self._turn(word[1:], "")
+        elif word == "/research" and stripped.lower() != "/research key":
+            self._chat_append(Static(Text(stripped), classes="user"))
+            self._research(stripped[len(word) :].strip())
         elif stripped.startswith("/") and not stripped.startswith("//"):
             self._chat_append(Static(Text(stripped), classes="user"))
             self._chat_command(stripped)
@@ -680,9 +684,12 @@ class SummonApp(App[None]):
         finally:
             chat.busy = False
             chat.last_activity = chat.clock()
-        final = (
-            chat.session.messages[-1]["content"] if kind == "more" else "".join(parts)
-        ) or "(no reply)"
+        kept = chat.session.messages[-1] if chat.session.messages else None
+        if kept is not None and kept["role"] == "assistant":
+            final = kept["content"]  # as kept: any stray reasoning removed
+        else:
+            final = "".join(parts)
+        final = final or "(no reply)"
         show(render(final, chat.math))
         bits = []
         if stats.tokens_per_second:
@@ -700,6 +707,26 @@ class SummonApp(App[None]):
         chat.files_note()
         if chat.on_turn:
             chat.on_turn()
+
+    @work(thread=True, group="chat")
+    def _research(self, arg: str) -> None:
+        """Look the papers up here (it takes a few seconds), then answer like any turn."""
+        chat = self.chat
+        if chat is None:
+            return
+        chat.busy = True
+        try:
+            content = chat.research_message(arg)
+        except SummonError as exc:
+            message = exc.message + (f"\n{exc.hint}" if exc.hint else "")
+            self.call_from_thread(
+                self._chat_append, Static(Text(message, style="red"), classes="note")
+            )
+            return
+        finally:
+            chat.busy = False
+        if content is not None:
+            self.call_from_thread(self._turn, "send", content)
 
     def _pick_attachment(self) -> None:
         def picked(path: str | None) -> None:

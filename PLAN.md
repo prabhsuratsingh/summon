@@ -641,6 +641,15 @@ summon = "summon.cli:app"
 
 ## 9. Later ideas
 
+- Research, next steps (after `/research` with arXiv and Semantic Scholar):
+  - General web search for non-paper questions: a search API (Brave, Tavily, Exa) or a
+    self-hosted SearXNG, fetching the top pages in parallel and extracting their text.
+  - `/research --full`: fetch the PDFs of the top few papers (arXiv) and send their text,
+    not only abstracts.
+  - Automatic tool calling: the model decides when to search (vLLM tool-call parsers for
+    Qwen and others), instead of the user typing `/research`.
+  - OpenAlex as a keyless source of citation counts when Semantic Scholar has no key.
+
 - Multiple simultaneous deployments, switch with `/model`.
 - Extra math modes: `image` (matplotlib mathtext → PNG shown inline via Sixel/Kitty/iTerm, auto-detected; Windows Terminal 1.22+ and VS Code terminal support it) and `browser` (`/render` opens the reply as a KaTeX HTML page).
 - Expose the tunnelled endpoint for other local tools (`summon serve-local` → print `OPENAI_BASE_URL`).

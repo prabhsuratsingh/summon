@@ -143,6 +143,45 @@ def has_chat_template(
     return None if tok is None else bool(tok.get("chat_template"))
 
 
+def template_text(
+    repo_id: str, hf_token: str | None, http: httpx.Client | None = None
+) -> str | None:
+    """The chat template's source: ``chat_template.jinja``, else the one in
+    ``tokenizer_config.json``. None if the repo has neither or cannot be read."""
+    url = f"{client.HF_ENDPOINT}/{repo_id}/resolve/main/chat_template.jinja"
+    headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else {}
+    owns = http is None
+    session = http or httpx.Client(timeout=10.0, follow_redirects=True)
+    try:
+        response = session.get(url, headers=headers)
+        if response.status_code == 200:
+            return response.text
+        tok = fetch_json(repo_id, "tokenizer_config.json", hf_token, session)
+    except (httpx.HTTPError, ServiceError):
+        return None
+    finally:
+        if owns:
+            session.close()
+    template = (tok or {}).get("chat_template")
+    if isinstance(template, list):  # named templates: [{"name": "default", "template": ...}]
+        template = next((t.get("template") for t in template if t.get("name") == "default"), None)
+    return template if isinstance(template, str) else None
+
+
+# The prompt for the reply ends with an open "<think>" ('...assistant\n<think>\n'), so
+# the model's output starts mid-thought and only the closing tag appears in it.
+_OPENS_THINK = re.compile(r"<think>(?:\\n|\n)*['\"]")
+
+
+def opens_think(template: str | None) -> bool:
+    """Whether this chat template starts each reply inside a <think> block (Qwen3.5+,
+    DeepSeek-R1). Then the reply holds reasoning, ``</think>``, then the answer."""
+    if not template or "add_generation_prompt" not in template:
+        return False
+    tail = template[template.rfind("add_generation_prompt") :]
+    return bool(_OPENS_THINK.search(tail))
+
+
 def instruct_candidates(repo_id: str) -> list[str]:
     """Likely names of the chat-tuned sibling of a base model, most likely first:
     ``gemma-3-1b-pt`` -> ``gemma-3-1b-it``, ``Qwen3-8B-Base`` -> ``Qwen3-8B``,

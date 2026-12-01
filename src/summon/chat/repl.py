@@ -11,17 +11,19 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from summon.chat import files, history
+from summon.chat import files, history, research
 from summon.chat.render import MathMode, StreamView, render
 from summon.chat.session import MODES, ChatSession, TurnStats
+from summon.core import secrets
 from summon.core.errors import SummonError
+from summon.core.secrets import Secret
 
 HELP = [
     ("/help", "this list"),
@@ -33,6 +35,8 @@ HELP = [
     ("/retry", "regenerate the last reply"),
     ("/attach <file> [file...]", "send documents (text, code, PDF, .docx) with your next message"),
     ("/save [n|all|reply] [name]", "save a file from the last reply (default: Downloads/summon)"),
+    ("/research [--cited] [--n N] <question>", "look up papers and answer from them"),
+    ("/research key", "add a free Semantic Scholar API key (it rarely answers without one)"),
     ("/mode chat|transcript|complete", "how messages reach the model (base models: transcript)"),
     ("/more", "keep writing the last reply"),
     ("/stop [text|none]", "show, add or clear a stop sequence"),
@@ -109,6 +113,7 @@ class ChatApp:
         self.exit_reason: str | None = None  # "idle" when the idle timer ended the chat
         self._pt_app: object = None
         self.attachments: list[files.Attachment] = []  # sent with the next message
+        self.ask_secret: Callable[[str], str] = _ask_secret  # the app swaps in a dialog
         session.on_notice = lambda message: self.console.print(f"[yellow]{escape(message)}[/]")
 
     # ----------------------------------------------------------------------- status
@@ -339,6 +344,7 @@ class ChatApp:
             "/math": self._math,
             "/retry": self._retry,
             "/attach": self._attach,
+            "/research": self._research,
             "/save": self._save,
             "/mode": self._mode,
             "/more": self._more,
@@ -461,6 +467,71 @@ class ChatApp:
         text = arg.replace("\\n", "\n")  # "/stop \n\n" stops at a blank line
         self.session.stop.append(text)
         self.console.print(f"Generation stops at {escape(repr(text))}.")
+
+    def _research(self, arg: str) -> None:
+        content = self.research_message(arg)
+        if content is not None:
+            self._run_turn(lambda on_event: self.session.send(content, on_event))
+
+    def research_message(self, arg: str) -> str | None:
+        """``/research``: look papers up, list them, and return the message for the model
+        (the papers as a document, then the question). None: nothing to send."""
+        if arg.strip().lower() == "key":
+            self._research_key()
+            return None
+        question, sort, n = parse_research(arg)
+        queries: list[str] = []
+        if self.session.mode == "chat":
+            self.console.print("[dim]Turning the question into search queries...[/]")
+            queries = research.model_queries(self.session.client, self.session.model, question)
+        searched = " · ".join(queries) or research.topic_text(question)
+        self.console.print(f"[dim]Searching arXiv and Semantic Scholar for: {escape(searched)}[/]")
+        results = research.search(
+            question, n=n, sort=sort, s2_key=secrets.get(Secret.S2_API_KEY), queries=queries
+        )
+        for note in results.notes:
+            self.console.print(f"[yellow]{escape(note)}[/]")
+        if not results.papers:
+            raise SummonError(
+                f"No papers found for {results.query!r}",
+                hint="Try fewer or broader words, or --cited to search all years.",
+            )
+        today = date.today()
+        room = self.session.context - self.session.tokens_in_context
+        doc, shown = research.document(
+            results, today, max_chars=int(room * 0.5 * files.CHARS_PER_TOKEN)
+        )
+        for i, p in enumerate(results.papers[:shown], 1):
+            extra = f" · {p.citations} citations" if p.citations is not None else ""
+            self.console.print(
+                f"  [cyan]\\[{i}][/] [dim]{p.published}[/] "
+                f"[link={p.url}]{escape(p.title)}[/link][dim]{extra}[/]"
+            )
+        if shown < len(results.papers):
+            self.console.print(f"[dim]  (only {shown} fit the context)[/]")
+        self.attachments.append(files.Attachment(f"research: {results.query}", doc, "research"))
+        return self.compose(research.instruction(question, today))
+
+    def _research_key(self) -> None:
+        secret = Secret.S2_API_KEY
+        current = secrets.get(secret)
+        if current and secrets.source(secret) == "env":
+            self.console.print(f"Using {secret.env_var} from the environment.")
+            return
+        state = f"saved ({secrets.mask(current)})" if current else "not set"
+        self.console.print(
+            f"Semantic Scholar API key: {state}. Keys are free: "
+            f"[link={research.S2_KEY_URL}]{research.S2_KEY_URL}[/link]"
+        )
+        value = self.ask_secret("Key (Enter keeps it as it is, 'none' removes it):").strip()
+        if not value:
+            return
+        if value.lower() == "none":
+            secrets.delete(secret)
+            self.console.print("Removed.")
+            return
+        where = secrets.put(secret, value)
+        self.console.print(f"[green]Saved[/] to the {where}.")
 
     def _attach(self, arg: str) -> None:
         if not arg:
@@ -745,3 +816,33 @@ def history_table(convs: list[history.Conversation], current: int | None = None)
 
 def max_label(max_tokens: int | None) -> str:
     return "auto" if max_tokens is None else str(max_tokens)
+
+
+def parse_research(arg: str) -> tuple[str, str, int]:
+    """``[--cited] [--n N] question`` -> (question, sort, number of papers)."""
+    words = arg.split()
+    sort, n, rest = "recent", research.DEFAULT_PAPERS, []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word == "--cited":
+            sort = "cited"
+        elif word in ("--n", "-n") and i + 1 < len(words) and words[i + 1].isdigit():
+            n = max(1, min(int(words[i + 1]), research.MAX_PAPERS))
+            i += 1
+        else:
+            rest.append(word)
+        i += 1
+    question = " ".join(rest)
+    if not question:
+        raise SummonError(
+            "Usage: /research [--cited] [--n N] <question>",
+            hint="/research latest papers on mechanistic interpretability",
+        )
+    return question, sort, n
+
+
+def _ask_secret(message: str) -> str:
+    from prompt_toolkit import prompt
+
+    return prompt(message + " ", is_password=True)

@@ -16,6 +16,8 @@ from summon.deploy import health, remote
 from summon.deploy.remote import SshTarget, Tunnel
 from summon.engines import registry
 from summon.engines.base import HEARTBEAT_COMMAND, LOG_FILE
+from summon.hub import client as hub_client
+from summon.hub import inspect as hub_inspect
 from summon.providers.vast.client import VastClient
 
 
@@ -76,6 +78,9 @@ def build_chat(
         max_tokens=settings.chat.max_tokens,
         deployment_name=dep.name,
         mode="transcript" if dep.chat_mode == "transcript" else "chat",
+        opens_think=hub_inspect.opens_think(
+            hub_inspect.template_text(dep.model_id, hub_client.token())
+        ),
     )
 
     def logs(lines: int) -> str:

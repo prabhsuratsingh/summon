@@ -27,6 +27,7 @@ Source = Literal["env", "keyring", "file"]
 class Secret(StrEnum):
     VAST_API_KEY = "vast_api_key"
     HF_TOKEN = "hf_token"
+    S2_API_KEY = "semantic_scholar_api_key"  # optional, for /research
 
     @property
     def env_var(self) -> str:
@@ -34,7 +35,11 @@ class Secret(StrEnum):
 
     @property
     def label(self) -> str:
-        return {"vast_api_key": "Vast.ai API key", "hf_token": "Hugging Face token"}[self.value]
+        return {
+            "vast_api_key": "Vast.ai API key",
+            "hf_token": "Hugging Face token",
+            "semantic_scholar_api_key": "Semantic Scholar API key",
+        }[self.value]
 
 
 class _Store(Protocol):

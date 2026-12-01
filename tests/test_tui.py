@@ -311,3 +311,38 @@ def test_attach_in_the_chat_opens_a_file_picker(tmp_path: Any) -> None:
         assert [a.name for a in app.chat.attachments] == ["notes.txt"]
 
     run(body)
+
+
+def test_research_in_the_chat_looks_up_papers_then_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx2
+
+    from summon.chat import research
+
+    dep = deployment("qwen-aaaa")
+    server = FakeServer([lambda _: httpx2.Response(500, json={}), sse(["See [1]."])])
+    paper = research.Paper("SAEs Work", ("Ada",), "2026-11-20", "Yes.", "https://arxiv.org/abs/1")
+    monkeypatch.setattr(
+        research, "search", lambda question, **kw: research.Results(question, [paper], [])
+    )
+
+    async def body(app: SummonApp, pilot: Any) -> None:
+        session = ChatSession(
+            client=server.client(), model=dep.served_name, context=8192, persist=False
+        )
+        app.chat = ChatApp(app.chat_console, session)
+        app.conn = type("C", (), {"dep": dep, "tunnel": FakeTunnel()})()
+        box = app.query_one("#chatinput", Input)
+        box.disabled = False
+        app.set_tab("chat")
+        box.focus()
+        await pilot.press(*"/research sparse autoencoders", "enter")
+        for _ in range(3):  # the search worker starts the reply worker
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+        assert session.messages[-1] == {"role": "assistant", "content": "See [1]."}
+        assert "[1] SAEs Work" in server.requests[1]["messages"][-1]["content"]
+        assert not app.chat.busy
+
+    run(body)
