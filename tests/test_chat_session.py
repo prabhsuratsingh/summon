@@ -196,3 +196,28 @@ def test_a_stray_closing_tag_is_learned() -> None:
     events, on = collect()
     chat.send("again", on)
     assert ("think", "x") in events and chat.messages[-1]["content"] == "y"
+
+
+def test_hidden_reasoning_does_not_count_as_conversation() -> None:
+    server = FakeServer([sse(["Short answer."], usage=(100, 9000), reasoning=["x" * 50])])
+    chat = session(server)
+    chat.send("hi", collect()[1])
+    assert chat.tokens_in_context < 200  # not 9,100: the reasoning is gone
+
+
+def test_think_off_asks_the_template_to_skip_reasoning() -> None:
+    server = FakeServer([sse(["We think.</think>Answer"])])
+    chat = session(server, opens_think=True, think=False)
+    chat.send("hi", collect()[1])
+    assert server.requests[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert chat.messages[-1]["content"] == "Answer"  # a stray tag is still cleaned
+
+
+def test_a_server_that_refuses_template_kwargs_is_asked_again_without() -> None:
+    def refuse(_: dict[str, Any]) -> httpx2.Response:
+        return httpx2.Response(400, json={"message": "Extra inputs are not permitted"})
+
+    server = FakeServer([refuse, sse(["ok"])])
+    chat = session(server, think=False)
+    chat.send("hi", collect()[1])
+    assert "chat_template_kwargs" not in server.requests[1]

@@ -346,3 +346,33 @@ def test_research_in_the_chat_looks_up_papers_then_answers(
         assert not app.chat.busy
 
     run(body)
+
+
+def test_edit_in_the_chat_applies_the_reply_to_the_document(tmp_path: Any) -> None:
+    dep = deployment("qwen-aaaa")
+    src = tmp_path / "notes.md"
+    src.write_text("Teh plan.\n", encoding="utf-8")
+    edits = "<<<<<<< FIND\nTeh plan.\n=======\nThe plan.\n>>>>>>> REPLACE"
+    server = FakeServer([sse([edits])])
+
+    async def body(app: SummonApp, pilot: Any) -> None:
+        session = ChatSession(
+            client=server.client(), model=dep.served_name, context=8192, persist=False
+        )
+        app.chat = ChatApp(app.chat_console, session)
+        app.conn = type("C", (), {"dep": dep, "tunnel": FakeTunnel()})()
+        box = app.query_one("#chatinput", Input)
+        box.disabled = False
+        app.set_tab("chat")
+        box.focus()
+        box.value = f"/edit {src} fix the typo"
+        await pilot.press("enter")
+        for _ in range(3):  # the open worker starts the reply worker
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+        assert app.chat.editing is not None and app.chat.editing.text == "The plan.\n"
+        await pilot.press(*"/edit", "enter")  # a document is open: no picker
+        await pilot.pause()
+        assert not isinstance(app.screen, screens.FilePicker)
+
+    run(body)

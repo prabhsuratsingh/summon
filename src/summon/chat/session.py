@@ -182,6 +182,7 @@ class ChatSession:
     temperature: float = 0.7
     max_tokens: int | None = None  # None: as much as the context has room for
     opens_think: bool = False  # the chat template starts replies inside <think>
+    think: bool = True  # False: ask the template to skip reasoning (/edit needs none)
     deployment_name: str | None = None
     persist: bool = True
     messages: list[dict[str, str]] = field(default_factory=list)
@@ -344,7 +345,8 @@ class ChatSession:
             self._save("assistant", reply, stats)
         self.last = stats
         if stats.prompt_tokens is not None:
-            self._tokens_in_context = stats.prompt_tokens + (stats.completion_tokens or 0)
+            # The visible reply only: hidden reasoning is not kept in the conversation.
+            self._tokens_in_context = stats.prompt_tokens + int(len(reply) / CHARS_PER_TOKEN)
         return stats
 
     def continue_last(self, on_event: OnEvent) -> TurnStats:
@@ -372,7 +374,38 @@ class ChatSession:
         if more:
             self._save("assistant", more, stats)
         self.last = stats
+        if stats.prompt_tokens is not None:
+            self._tokens_in_context = stats.prompt_tokens + int(len(more) / CHARS_PER_TOKEN)
         return stats
+
+    def record_turn(self, user: str, assistant: str) -> None:
+        """Add a turn that happened outside the chat API (a long /edit) to the
+        conversation, so the model and the saved history know about it."""
+        for role, content in (("user", user), ("assistant", assistant)):
+            self.messages.append({"role": role, "content": content})
+            self._save(role, content)
+
+    def complete_once(self, content: str, max_tokens: int) -> tuple[str, str | None]:
+        """One request outside the conversation, not streamed and without reasoning:
+        (reply, finish_reason). Used to edit the parts of a long document at once."""
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": min(self.temperature, 0.3),  # edits, not creative writing
+            "max_tokens": max_tokens,
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+        }
+        try:
+            response = self._create(self.client.chat.completions, body)
+        except openai.APIConnectionError as exc:
+            raise ServiceError("Lost the connection to the model", hint=str(exc)) from exc
+        except openai.APIStatusError as exc:
+            raise ServiceError(
+                f"The model server returned {exc.status_code}", hint=_detail(exc)
+            ) from exc
+        choice = response.choices[0] if response.choices else None
+        text = (choice.message.content or "") if choice else ""
+        return text.rsplit("</think>", 1)[-1].lstrip("\n"), choice.finish_reason if choice else None
 
     def retry(self, on_event: OnEvent) -> TurnStats:
         """Regenerate the last reply."""
@@ -395,7 +428,7 @@ class ChatSession:
         starting a new one (vLLM and SGLang need the flags; llama.cpp and Ollama
         continue a trailing assistant message on their own)."""
         stats = TurnStats()
-        splitter = ThinkSplitter(implicit=self.opens_think and prompt is None)
+        splitter = ThinkSplitter(implicit=self.opens_think and prompt is None and self.think)
         reply: list[str] = []
         thought: list[str] = []
         started = time.monotonic()
@@ -433,6 +466,8 @@ class ChatSession:
                     "continue_final_message": True,
                     "add_generation_prompt": False,
                 }
+            elif not self.think:
+                common["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
         else:
             common["prompt"] = prompt
         try:
@@ -508,6 +543,14 @@ class ChatSession:
             try:
                 return api.create(**common)
             except openai.APIStatusError as exc:
+                kwargs = common.get("extra_body", {})
+                refused = exc.status_code == 400 and not _overflow(_detail(exc))
+                if refused and "chat_template_kwargs" in kwargs:
+                    # A server that does not take chat_template_kwargs: ask without it.
+                    common["extra_body"] = {
+                        k: v for k, v in kwargs.items() if k != "chat_template_kwargs"
+                    }
+                    continue
                 smaller = common["max_tokens"] // 2
                 if not (
                     exc.status_code == 400

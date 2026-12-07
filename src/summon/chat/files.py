@@ -150,7 +150,7 @@ def with_attachments(text: str, attachments: list[Attachment]) -> str:
     return "\n\n".join([*blocks, ask])
 
 
-_DOC = re.compile(r'<document name="([^"]*)">\n.*?\n</document>\n*', re.S)
+_DOC = re.compile(r'<document name="([^"]*)"[^>]*>\n.*?\n</document>\n*', re.S)
 
 
 def collapse_attachments(content: str) -> str:
@@ -231,6 +231,21 @@ def files_dir(configured: str | None = None) -> Path:
 
 def save_text(text: str, name: str, folder: Path) -> Path:
     """Write ``text`` to ``folder/name`` without overwriting: answer.tex, answer-2.tex, ..."""
+    target = free_path(name, folder)
+    target.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    return target
+
+
+def save_bytes(data: bytes, name: str, folder: Path) -> Path:
+    """Write ``data`` to ``folder/name`` without overwriting."""
+    target = free_path(name, folder)
+    target.write_bytes(data)
+    return target
+
+
+def free_path(name: str, folder: Path) -> Path:
+    """``folder/name``, or ``name-2``, ``name-3``... if taken. Only the file name of
+    ``name`` is used, so it cannot point outside ``folder``."""
     safe = Path(name).name.strip() or "file.txt"
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / safe
@@ -239,5 +254,4 @@ def save_text(text: str, name: str, folder: Path) -> Path:
     while target.exists():
         target = folder / f"{stem}-{n}{suffix}"
         n += 1
-    target.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
     return target

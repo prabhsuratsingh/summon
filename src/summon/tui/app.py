@@ -618,19 +618,28 @@ class SummonApp(App[None]):
         if word == "/attach" and stripped == "/attach":
             self._pick_attachment()
             return
+        if stripped == "/edit" and chat.editing is None:
+            self._pick_document()
+            return
         if word in ("/retry", "/more"):
             self._chat_append(Static(Text(stripped), classes="user"))
             self._turn(word[1:], "")
         elif word == "/research" and stripped.lower() != "/research key":
             self._chat_append(Static(Text(stripped), classes="user"))
             self._research(stripped[len(word) :].strip())
+        elif word == "/edit":
+            self._chat_append(Static(Text(stripped), classes="user"))
+            self._edit(stripped[len(word) :].strip())
         elif stripped.startswith("/") and not stripped.startswith("//"):
             self._chat_append(Static(Text(stripped), classes="user"))
             self._chat_command(stripped)
         else:
             message = stripped[1:] if stripped.startswith("//") else text.strip("\n")
             self._chat_append(Static(Text(f"> {message}"), classes="user"))
-            self._turn("send", chat.compose(message))
+            if chat.editing is not None:
+                self._edit_request(message)
+            else:
+                self._turn("send", chat.compose(message))
 
     @work(thread=True, group="chat")
     def _chat_command(self, line: str) -> None:
@@ -675,6 +684,7 @@ class SummonApp(App[None]):
             if kind == "send":
                 stats = chat.session.send(text, on_event)
             elif kind == "retry":
+                chat.before_retry()
                 stats = chat.session.retry(on_event)
             else:
                 stats = chat.session.continue_last(on_event)
@@ -704,7 +714,7 @@ class SummonApp(App[None]):
             self.call_from_thread(
                 self._chat_append, Static(Text(" · ".join(bits), style="dim"), classes="note")
             )
-        chat.files_note()
+        chat.after_reply()
         if chat.on_turn:
             chat.on_turn()
 
@@ -727,6 +737,48 @@ class SummonApp(App[None]):
             chat.busy = False
         if content is not None:
             self.call_from_thread(self._turn, "send", content)
+
+    @work(thread=True, group="chat")
+    def _edit(self, arg: str) -> None:
+        """Open a document (or undo/diff/done); a change request then runs as a turn."""
+        chat = self.chat
+        if chat is None:
+            return
+        try:
+            content = chat.edit_command(arg)
+        except SummonError as exc:
+            message = exc.message + (f"\n{exc.hint}" if exc.hint else "")
+            self.call_from_thread(
+                self._chat_append, Static(Text(message, style="red"), classes="note")
+            )
+            return
+        if content is not None:
+            self.call_from_thread(self._turn, "send", content)
+
+    @work(thread=True, group="chat")
+    def _edit_request(self, message: str) -> None:
+        """A change request while editing: long documents are edited here, in parts."""
+        chat = self.chat
+        if chat is None:
+            return
+        try:
+            content = chat.edit_request(message)
+        except SummonError as exc:
+            text = exc.message + (f"\n{exc.hint}" if exc.hint else "")
+            self.call_from_thread(
+                self._chat_append, Static(Text(text, style="red"), classes="note")
+            )
+            return
+        if content is not None:
+            self.call_from_thread(self._turn, "send", content)
+
+    def _pick_document(self) -> None:
+        def picked(path: str | None) -> None:
+            if path and self.chat is not None:
+                self._chat_append(Static(Text(f"/edit {path}"), classes="user"))
+                self._edit(f'"{path}"')
+
+        self.push_screen(screens.FilePicker("Pick a document to edit"), picked)
 
     def _pick_attachment(self) -> None:
         def picked(path: str | None) -> None:

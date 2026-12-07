@@ -6,10 +6,12 @@ clears the input line); Ctrl+D or /exit leaves.
 """
 
 import contextlib
+import re
 import shlex
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -17,8 +19,9 @@ from pathlib import Path
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
-from summon.chat import files, history, research
+from summon.chat import edit, files, history, research
 from summon.chat.render import MathMode, StreamView, render
 from summon.chat.session import MODES, ChatSession, TurnStats
 from summon.core import secrets
@@ -35,6 +38,11 @@ HELP = [
     ("/retry", "regenerate the last reply"),
     ("/attach <file> [file...]", "send documents (text, code, PDF, .docx) with your next message"),
     ("/save [n|all|reply] [name]", "save a file from the last reply (default: Downloads/summon)"),
+    (
+        "/edit <file> [request]",
+        "edit a document (LaTeX, text, Markdown, code, Word); /save saves it",
+    ),
+    ("/edit undo|diff|done", "revert the last change; all changes so far; stop editing"),
     ("/research [--cited] [--n N] <question>", "look up papers and answer from them"),
     ("/research key", "add a free Semantic Scholar API key (it rarely answers without one)"),
     ("/mode chat|transcript|complete", "how messages reach the model (base models: transcript)"),
@@ -114,6 +122,8 @@ class ChatApp:
         self._pt_app: object = None
         self.attachments: list[files.Attachment] = []  # sent with the next message
         self.ask_secret: Callable[[str], str] = _ask_secret  # the app swaps in a dialog
+        self.editing: edit.EditDoc | None = None  # /edit: messages become change requests
+        self._edits_seen: tuple[int, int] = (-1, 0)  # (reply index, edit blocks applied)
         session.on_notice = lambda message: self.console.print(f"[yellow]{escape(message)}[/]")
 
     # ----------------------------------------------------------------------- status
@@ -198,7 +208,13 @@ class ChatApp:
     # ----------------------------------------------------------------------- turns
 
     def ask(self, text: str) -> TurnStats | None:
-        content = self.compose(text)
+        if self.editing is not None:
+            edit_content = self.edit_request(text)
+            if edit_content is None:
+                return None
+            content = edit_content
+        else:
+            content = self.compose(text)
         return self._run_turn(lambda on_event: self.session.send(content, on_event))
 
     def compose(self, text: str) -> str:
@@ -279,12 +295,241 @@ class ChatApp:
         if stats.finish_reason == "length":
             note += " · hit the reply limit (/more continues it)"
         self.console.print(f"[dim]{note}[/]")
-        self.files_note()
+        self.after_reply()
         if self.session.near_limit():
             self.console.print(
                 f"[yellow]Context is nearly full ({_tokens(self.session.tokens_in_context)}"
                 f"/{_tokens(self.session.context)}).[/] /compact drops old turns; /new starts over."
             )
+
+    def after_reply(self) -> None:
+        """After a reply: apply its edits (while editing), else name its files."""
+        if self.editing is not None:
+            self._apply_edits(self.editing)
+        else:
+            self.files_note()
+
+    def before_retry(self) -> None:
+        """/retry regenerates the last reply: take back the changes it made first."""
+        index = len(self.session.messages) - 1
+        if self.editing is not None and self._edits_seen[0] == index and self.editing.undo():
+            self._edits_seen = (-1, 0)
+            self.console.print(f"[dim]Took back that reply's changes to {self.editing.name}.[/]")
+
+    def _apply_edits(self, doc: edit.EditDoc) -> None:
+        reply = self._last_reply()
+        if reply is None:
+            return
+        index = len(self.session.messages) - 1
+        cut_off = self.session.last is not None and self.session.last.finish_reason == "length"
+        changes = edit.parse_changes(reply, cut_off=cut_off)
+        done = self._edits_seen[1] if self._edits_seen[0] == index else 0  # after /more
+        fresh = changes[done:]
+        self._edits_seen = (index, len(changes))
+        outcome = edit.Outcome()
+        new = doc.text
+        if fresh:
+            new, outcome = edit.apply_changes(doc.text, fresh)
+        elif not changes:
+            whole = edit.whole_document(reply, doc.text)
+            if whole is not None:
+                new, outcome = whole, edit.Outcome(applied=1, whole=True)
+        for problem in outcome.failed:
+            self.console.print(f"[yellow]{escape(problem)}[/]")
+        if new == doc.text:
+            if not changes and not outcome.whole:
+                self.console.print(
+                    f"[yellow]{escape(doc.name)} was not changed.[/] "
+                    f"{escape(edit.why_nothing(reply, doc.text))}"
+                )
+                self.console.print(f"[dim]{SMALL_MODEL_HINT}[/]")
+            elif outcome.failed:
+                self.console.print(
+                    f"[yellow]{escape(doc.name)} was not changed.[/] [dim]/retry asks again; "
+                    "quoting the exact text to change in your request helps.[/]"
+                )
+            return
+        what = (
+            "The model rewrote the whole document"
+            if outcome.whole
+            else f"Applied {outcome.applied} of {len(fresh)} change(s)"
+        )
+        self._show_update(doc, new, what)
+
+    def _show_update(self, doc: edit.EditDoc, new: str, what: str) -> None:
+        before = doc.text
+        doc.update(new)
+        self._print_diff(before, new, doc.name)
+        self.console.print(
+            f"[green]{what}.[/] [dim]/save writes {escape(doc.saved_name())} · "
+            "/edit undo takes it back · keep typing to change more[/]"
+        )
+
+    def edit_request(self, request: str) -> str | None:
+        """A change request for the open document. A short document goes to the model
+        as one streamed turn: returns that message. A long one is edited in parts,
+        all at once, right here: returns None."""
+        doc = self.editing
+        assert doc is not None
+        if doc.tokens <= edit.PARTS_FROM_TOKENS:
+            self._supersede_old_versions()
+            return self.compose(edit.edit_message(doc, request))
+        self.busy = True
+        try:
+            self._edit_in_parts(doc, request)
+        finally:
+            self.busy = False
+            self.last_activity = self.clock()
+        return None
+
+    def _edit_in_parts(self, doc: edit.EditDoc, request: str) -> None:
+        parts = edit.split_parts(doc.text, doc.kind)
+        n = len(parts)
+        self.console.print(
+            f"[dim]{escape(doc.name)} is long, so summon edits it in {n} parts at once...[/]"
+        )
+        started = time.monotonic()
+        results: list[str | None] = [None] * n
+        applied, whole, failed = 0, 0, 0
+
+        def budget(part: str) -> int:
+            tokens = int(len(part) / files.CHARS_PER_TOKEN)
+            room = self.session.context - tokens - 1500  # the instructions and a margin
+            return max(256, min(room, tokens * 2 + 1024))
+
+        with ThreadPoolExecutor(max_workers=min(n, PARALLEL_PARTS)) as pool:
+            jobs = {
+                pool.submit(
+                    self.session.complete_once,
+                    edit.part_message(doc.name, k + 1, n, part, request),
+                    budget(part),
+                ): k
+                for k, part in enumerate(parts)
+            }
+            for job in as_completed(jobs):
+                k = jobs[job]
+                try:
+                    reply, finish = job.result()
+                except SummonError as exc:
+                    failed += 1
+                    self.console.print(f"[yellow]  part {k + 1}/{n}: {escape(exc.message)}[/]")
+                    continue
+                new_part, outcome = edit.apply_part(parts[k], reply, finish)
+                results[k] = new_part
+                applied += outcome.applied
+                whole += outcome.whole
+                if outcome.failed:
+                    failed += 1
+                    note = f"[yellow]not changed: {escape('; '.join(outcome.failed))}[/]"
+                elif outcome.whole:
+                    note = "rewritten"
+                elif outcome.applied:
+                    note = f"{outcome.applied} change(s)"
+                else:
+                    note = "no changes needed"
+                self.console.print(f"[dim]  part {k + 1}/{n}:[/] {note}")
+        new = "".join(r if r is not None else part for r, part in zip(results, parts, strict=True))
+        took = time.monotonic() - started
+        summary = f"Edited {doc.name} in {n} parts ({took:.0f} s)"
+        if failed:
+            summary += f"; {failed} part(s) left as they were"
+        self.session.record_turn(f"[/edit {doc.name}] {request}", summary + ".")
+        if new == doc.text:
+            self.console.print(f"[yellow]{escape(doc.name)} was not changed.[/]")
+            if failed:
+                self.console.print(f"[dim]{SMALL_MODEL_HINT}[/]")
+            return
+        self._show_update(doc, new, escape(summary))
+
+    def _print_diff(self, before: str, after: str, name: str, limit: int = 80) -> None:
+        lines = edit.diff(before, after, name)[2:]  # skip the ---/+++ header
+        for line in lines[:limit]:
+            style = "green" if line.startswith("+") else "red" if line.startswith("-") else "dim"
+            self.console.print(Text(line, style=style))
+        if len(lines) > limit:
+            self.console.print(f"[dim]... {len(lines) - limit} more diff lines (/edit diff)[/]")
+
+    def _supersede_old_versions(self) -> None:
+        """Earlier copies of the document in the history become a one-line note: each
+        change request sends the current version in full anyway."""
+        for m in self.session.messages:
+            if m["role"] == "user" and '<document name="' in m["content"]:
+                m["content"] = _OLD_VERSION.sub(
+                    lambda g: f"[{g.group(1)}, version {g.group(2)}: sent in full earlier]\n\n",
+                    m["content"],
+                )
+
+    # ----------------------------------------------------------------------- /edit
+
+    def _edit(self, arg: str) -> None:
+        content = self.edit_command(arg)
+        if content is not None:
+            self._run_turn(lambda on_event: self.session.send(content, on_event))
+
+    def edit_command(self, arg: str) -> str | None:
+        """``/edit``: open a document, or undo/diff/done. Returns the message to send
+        when the command included a change request."""
+        word = arg.strip().lower()
+        doc = self.editing
+        if not word:
+            if doc is None:
+                raise SummonError(
+                    "Usage: /edit <file> [what to change]",
+                    hint="LaTeX, Markdown, text, code and Word (.docx) files.",
+                )
+            state = f"version {doc.version}, changed" if doc.changed else "no changes yet"
+            self.console.print(f"Editing {escape(str(doc.path))} ({state}).")
+            return None
+        if word in ("done", "stop", "close"):
+            if doc is not None:
+                note = " Unsaved changes are dropped." if doc.changed else ""
+                self.console.print(f"Stopped editing {escape(doc.name)}.{note}")
+            self.editing = None
+            self.session.think = True
+            return None
+        if word in ("undo", "diff"):
+            if doc is None:
+                raise SummonError("No document is open", hint="/edit <file> opens one.")
+            if word == "diff":
+                if not doc.changed:
+                    self.console.print("No changes yet.")
+                else:
+                    self._print_diff(doc.original, doc.text, doc.name, limit=400)
+                return None
+            if not doc.undo():
+                raise SummonError("Nothing to undo")
+            self.console.print(
+                f"Took back the last change ({escape(doc.name)} version {doc.version})."
+            )
+            return None
+        if self.session.mode != "chat":
+            raise SummonError(
+                "/edit needs chat mode", hint="/mode chat (base models cannot follow it)."
+            )
+        path, request = split_edit_arg(arg)
+        new_doc = edit.open_document(path)
+        room = self.session.context - self.session.tokens_in_context
+        if new_doc.tokens * 2 > room:
+            raise SummonError(
+                f"{new_doc.name} is too long for this model's context "
+                f"(~{_tokens(new_doc.tokens)} tokens, {_tokens(room)} free)",
+                hint="Edit a shorter part (copy it into its own file), or /new to free context.",
+            )
+        if doc is not None and doc.changed and doc.path != new_doc.path:
+            self.console.print(
+                f"[yellow]Stopped editing {escape(doc.name)} (unsaved changes dropped).[/]"
+            )
+        self.editing = new_doc
+        self.session.think = False  # edits need no reasoning; it only eats the context
+        self._edits_seen = (-1, 0)
+        unit = "paragraphs" if new_doc.kind == "docx" else "lines"
+        count = new_doc.text.count("\n") + 1
+        self.console.print(
+            f"Editing [bold]{escape(new_doc.name)}[/] ({count} {unit}, ~{_tokens(new_doc.tokens)} "
+            "tokens). Your messages are now change requests. [dim]/save writes the edited copy; "
+            "/edit done stops.[/]"
+        )
+        return self.edit_request(request) if request else None
 
     def files_note(self) -> None:
         """After a reply: name the files in it, so the user knows /save will work."""
@@ -346,6 +591,7 @@ class ChatApp:
             "/attach": self._attach,
             "/research": self._research,
             "/save": self._save,
+            "/edit": self._edit,
             "/mode": self._mode,
             "/more": self._more,
             "/stop": self._stop_seq,
@@ -566,6 +812,10 @@ class ChatApp:
             self.console.print("[dim]It goes with your next message.[/]")
 
     def _save(self, arg: str) -> None:
+        words = arg.split(maxsplit=1)
+        if self.editing is not None and (not words or words[0].lower() == "doc"):
+            self._save_document(self.editing, words[1] if len(words) > 1 else None)
+            return
         reply = self._last_reply()
         if reply is None:
             raise SummonError("Nothing to save yet")
@@ -605,7 +855,17 @@ class ChatApp:
         path = files.save_text(blocks[index].code, name or names[index], folder)
         self.console.print(f"[green]Saved[/] {escape(str(path))}")
 
+    def _save_document(self, doc: edit.EditDoc, name: str | None) -> None:
+        if not doc.changed:
+            raise SummonError(f"No changes to {doc.name} yet", hint="Say what to change.")
+        from summon.core import config
+
+        folder = files.files_dir(config.load().chat.files_dir)
+        path = files.save_bytes(doc.render(), name or doc.saved_name(), folder)
+        self.console.print(f"[green]Saved[/] {escape(str(path))}")
+
     def _retry(self, _: str) -> None:
+        self.before_retry()
         self._run_turn(self.session.retry)
 
     def _compact(self, _: str) -> None:
@@ -846,3 +1106,30 @@ def _ask_secret(message: str) -> str:
     from prompt_toolkit import prompt
 
     return prompt(message + " ", is_password=True)
+
+
+PARALLEL_PARTS = 8  # parts of a long document sent at once
+
+SMALL_MODEL_HINT = (
+    "/retry asks again. Small models (around 7B) often cannot follow the edit format on "
+    "long documents; a larger instruct model (for example Qwen3 27B) does much better."
+)
+
+
+_OLD_VERSION = re.compile(r'<document name="([^"]*)" version="(\d+)">\n.*?\n</document>\n*', re.S)
+
+
+def split_edit_arg(arg: str) -> tuple[str, str]:
+    """``/edit`` arguments: (file path, change request). The path may be quoted, or
+    contain spaces: the longest run of leading words that names a file wins."""
+    arg = arg.strip()
+    if arg[:1] in ('"', "'"):
+        end = arg.find(arg[0], 1)
+        if end != -1:
+            return arg[1:end], arg[end + 1 :].strip()
+    words = arg.split(" ")
+    for i in range(len(words), 0, -1):
+        candidate = " ".join(words[:i])
+        if Path(candidate).expanduser().is_file():
+            return candidate, " ".join(words[i:]).strip()
+    return words[0], " ".join(words[1:]).strip()

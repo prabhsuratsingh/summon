@@ -641,6 +641,10 @@ summon = "summon.cli:app"
 
 ## 9. Later ideas
 
+- `/edit`, next steps: documents too long for the context (send only the sections a
+  request is about); tracked changes in Word output, so edits can be reviewed in Word;
+  `.pptx` and `.xlsx`.
+
 - Research, next steps (after `/research` with arXiv and Semantic Scholar):
   - General web search for non-paper questions: a search API (Brave, Tavily, Exa) or a
     self-hosted SearXNG, fetching the top pages in parallel and extracting their text.

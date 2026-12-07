@@ -107,13 +107,16 @@ class FilePicker(ModalScreen[str | None]):
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, start: str | None = None) -> None:
+    def __init__(
+        self, title: str = "Attach a document (text, code, PDF, .docx)", start: str | None = None
+    ) -> None:
         super().__init__()
+        self.title_text = title
         self.start = start or str(Path.cwd())
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog picker"):
-            yield Label("Attach a document (text, code, PDF, .docx)", classes="dialog-title")
+            yield Label(self.title_text, classes="dialog-title")
             yield Input(placeholder="Path, or pick below", id="path")
             yield DirectoryTree(self.start, id="tree")
             yield Label("[dim]Enter on a file: attach · Backspace in the tree: up · Esc: cancel[/]")
@@ -171,6 +174,10 @@ HELP_TEXT = """\
   /attach FILE       the same, by path (drag a file onto the terminal to paste its path)
   /save              save the file in the last reply ("write that as a LaTeX file")
   /save all | N | reply [NAME]   every file, one of them, or the whole reply as Markdown
+  /edit              pick a document to edit (LaTeX, text, Markdown, code, Word)
+  /edit FILE [WHAT]  the same, by path; then say what to change, as often as you like
+  /edit undo | diff | done   take back the last change; all changes; stop editing
+  /save              while editing: save the edited document (NAME-edited.ext)
   /research QUESTION look up recent papers (arXiv, Semantic Scholar) and answer from them
                      --cited: most-cited, any year · --n N: how many papers (default 12)
   /research key      add a free Semantic Scholar API key (it rarely answers without one)

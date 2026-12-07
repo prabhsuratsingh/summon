@@ -174,6 +174,7 @@ LaTeX math is shown as Unicode (`∫₀³ x² dx = 9`). Conversations are saved 
 | `/temp <0-2>`, `/max <n\|auto>` | temperature and maximum tokens per reply (auto, the default: all the room left in the context) |
 | `/retry`, `/compact` | regenerate the last reply; drop old turns to free context |
 | `/attach <file>`, `/save [n\|all\|reply] [name]` | send a document with your next message; save a file from the last reply (see Files below) |
+| `/edit <file> [request]`, `/edit undo\|diff\|done` | change a document by asking; `/save` saves the edited copy (see Editing documents below) |
 | `/research <question>` | look up recent papers and answer from them (see Research below) |
 | `/mode chat\|transcript\|complete` | how messages reach the model (see Base models below) |
 | `/more`, `/stop <text>\|none` | keep writing the last reply; add or clear a stop sequence |
@@ -212,6 +213,54 @@ Saved C:\Users\you\Downloads\summon\proof.tex
   existing files are never overwritten.
 - summon asks the model to name the files it writes. Without a name, it picks one from the
   language (`summon-12-1.tex`).
+
+### Editing documents
+
+`/edit` changes a document for you and gives you the edited copy. It works on LaTeX,
+Markdown, text, code and Word (`.docx`) files.
+
+```
+> /edit report.docx fix the typos and make the summary shorter
+Editing report.docx (42 paragraphs, ~3.1k tokens). Your messages are now change requests.
+-Revenue grew 12 percent this quater.
++Revenue grew 12 percent this quarter.
+Applied 4 of 4 change(s). /save writes report-edited.docx
+> also add a risk about chip prices
+...
+> /save
+Saved C:\Users\you\Downloads\summon\report-edited.docx
+```
+
+- While a document is open, every message is a change request, so you can keep asking
+  for more. After each reply summon shows what changed. `/edit undo` takes back the last
+  change, `/edit diff` shows every change so far, and `/edit done` stops editing. In the
+  app, `/edit` on its own opens a file picker.
+- The model does not retype the document: it replies with only the passages to change,
+  and summon applies them to your file. Everything else stays exactly as it was, and long
+  documents do not take minutes to come back. If a change does not match the document,
+  summon says which one; `/retry` asks again.
+- For a request that changes nearly everything ("reword the whole paper"), the model may
+  send the complete new document instead. summon uses it only if it is complete: a
+  rewrite that stops before the end is not applied (it would delete the rest), and
+  `/more` asks the model to continue it.
+- Use a capable instruct model. Small models (around 7B) often cannot follow the edit
+  format on long documents; when a reply cannot be applied, summon says why.
+- `/save` writes `NAME-edited.ext` to `Downloads/summon`. Your original file is never
+  changed.
+- Word files keep their styles, headings, lists, tables, images, headers and footers.
+  A small change inside a paragraph keeps the formatting of the words around it; a
+  paragraph that is mostly rewritten takes the formatting of its first words.
+- PDFs and old `.doc` files cannot be edited in place. `/attach` them instead and ask the
+  model to write a new version as a file.
+- Long documents (over about 2,500 tokens, roughly 4 pages) are edited in parts of about
+  1,500 tokens, all sent at once. The server works on them together, so a 6-part paper
+  takes about as long as one part, and no reply comes near the context limit. summon
+  shows each part's result as it arrives; a part whose reply cannot be used is left as
+  it was, and summon says so.
+- While editing, the model's step-by-step reasoning is switched off (for models that
+  support that, like Qwen3): edits do not need it, and it can fill the context.
+- Shorter documents go in one request, which has to fit in the model's context (summon
+  checks). Earlier copies in the conversation are replaced by a one-line note.
 
 ### Research
 
